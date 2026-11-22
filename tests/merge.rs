@@ -1,0 +1,231 @@
+use std::{fs, path::Path};
+
+use chrono::{Duration, Local};
+use restic_shared_fs::merge;
+use rustic_backend::BackendOptions;
+use rustic_core::{
+    repofile::SnapshotFile, BackupOptions, ConfigOptions, FullIndex, IndexedStatus, KeyOptions,
+    LocalDestination, LsOptions, NoProgressBars, OpenStatus, PathList, Repository,
+    RepositoryBackends, RepositoryOptions, RestoreOptions, RusticResult, SnapshotOptions,
+};
+use tempfile::TempDir;
+
+struct TestRepo {
+    _temp: TempDir,
+    source: TempDir,
+    repo: Repository<NoProgressBars, IndexedStatus<FullIndex, OpenStatus>>,
+    options: RepositoryOptions,
+    backends: RepositoryBackends,
+}
+
+impl TestRepo {
+    fn new() -> RusticResult<Self> {
+        let temp = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let options = RepositoryOptions::default().password("test").no_cache(true);
+        let backends = BackendOptions::default()
+            .repository(temp.path().join("repo").to_string_lossy())
+            .to_backends()?;
+        let repo = Repository::new(&options, &backends)?
+            .init(&KeyOptions::default(), &ConfigOptions::default())?
+            .to_indexed()?;
+        Ok(Self {
+            _temp: temp,
+            source,
+            repo,
+            options,
+            backends,
+        })
+    }
+
+    fn refresh(&mut self) -> RusticResult<()> {
+        self.repo = Repository::new(&self.options, &self.backends)?
+            .open()?
+            .to_indexed()?;
+        Ok(())
+    }
+
+    fn snapshot_at(&self, source: &Path, time_offset: i64) -> RusticResult<SnapshotFile> {
+        let snapshot = SnapshotOptions::default()
+            .time(Local::now() - Duration::hours(1) + Duration::seconds(time_offset))
+            .to_snapshot()?;
+        self.repo.backup(
+            &BackupOptions::default()
+                .parent_opts(rustic_core::ParentOptions::default().force(true)),
+            &PathList::from_string(source.to_str().unwrap())?,
+            snapshot,
+        )
+    }
+
+    fn snapshot(&mut self, time_offset: i64) -> RusticResult<SnapshotFile> {
+        let snapshot = self.snapshot_at(self.source.path(), time_offset)?;
+        self.refresh()?;
+        Ok(snapshot)
+    }
+
+    fn write(&self, name: &str, contents: &str) {
+        let path = self.source.path().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    fn remove(&self, name: &str) {
+        let path = self.source.path().join(name);
+        if path.is_dir() {
+            fs::remove_dir_all(path).unwrap();
+        } else {
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    fn node(&self, snapshot: &SnapshotFile, path: &str) -> Option<rustic_core::repofile::Node> {
+        let root = self.repo.node_from_snapshot_and_path(snapshot, "").unwrap();
+        self.repo
+            .ls(&root, &LsOptions::default())
+            .unwrap()
+            .filter_map(Result::ok)
+            .find_map(|(candidate, node)| (candidate.ends_with(Path::new(path))).then_some(node))
+    }
+
+    fn contents(&self, snapshot: &SnapshotFile, path: &str) -> RusticResult<String> {
+        let node = self
+            .node(snapshot, path)
+            .expect("file missing from snapshot");
+        let mut contents = Vec::new();
+        self.repo.dump(&node, &mut contents)?;
+        Ok(String::from_utf8(contents).unwrap())
+    }
+
+    fn restore(&self, snapshot: &SnapshotFile, destination: &Path) -> RusticResult<()> {
+        let root = self.repo.node_from_snapshot_and_path(snapshot, "")?;
+        let nodes = self.repo.ls(&root, &LsOptions::default())?;
+        let options = RestoreOptions::default().no_ownership(true);
+        let destination = LocalDestination::new(destination.to_str().unwrap(), true, false)?;
+        let plan = self
+            .repo
+            .prepare_restore(&options, nodes.clone(), &destination, false)?;
+        self.repo.restore(plan, &options, nodes, &destination)
+    }
+}
+
+#[test]
+fn merges_two_snapshots() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("shared.txt", "ours");
+    test.write("ours.txt", "added by ours");
+    let ours = test.snapshot(1)?;
+    test.write("shared.txt", "theirs");
+    test.write("theirs.txt", "added by theirs");
+    let theirs = test.snapshot(2)?;
+
+    let merged = merge(&test.repo, ours, theirs, None)?;
+    test.refresh()?;
+    assert_eq!(test.contents(&merged, "shared.txt")?, "theirs");
+    assert_eq!(test.contents(&merged, "ours.txt")?, "added by ours");
+    assert_eq!(test.contents(&merged, "theirs.txt")?, "added by theirs");
+    Ok(())
+}
+
+#[test]
+fn three_way_merge_covers_additions_deletions_and_updates() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("deleted-by-ours.txt", "base");
+    test.write("deleted-by-theirs.txt", "base");
+    test.write("updated-by-ours.txt", "base");
+    test.write("updated-by-theirs.txt", "base");
+    test.write("conflict.txt", "base");
+    test.write("unchanged.txt", "base");
+    let base = test.snapshot(0)?;
+
+    test.remove("deleted-by-ours.txt");
+    test.write("updated-by-ours.txt", "ours update");
+    test.write("conflict.txt", "ours conflict");
+    test.write("ours-added.txt", "ours addition");
+    let ours = test.snapshot(1)?;
+    let unchanged = test.node(&ours, "unchanged.txt").unwrap();
+
+    // Create theirs independently so recreating base files does not alter their metadata.
+    let their_source = tempfile::tempdir().unwrap();
+    test.restore(&base, their_source.path())?;
+    let their_root = their_source
+        .path()
+        .join("tmp")
+        .join(test.source.path().file_name().unwrap());
+    fs::remove_file(their_root.join("deleted-by-theirs.txt")).unwrap();
+    fs::write(their_root.join("updated-by-theirs.txt"), "theirs update").unwrap();
+    fs::write(their_root.join("conflict.txt"), "theirs conflict").unwrap();
+    fs::write(their_root.join("theirs-added.txt"), "theirs addition").unwrap();
+    let theirs = test.snapshot_at(&their_root, 2)?;
+    test.refresh()?;
+
+    let merged = merge(&test.repo, ours, theirs, Some(base.clone()))?;
+    test.refresh()?;
+    assert!(test.node(&merged, "deleted-by-ours.txt").is_none());
+    assert!(test.node(&merged, "deleted-by-theirs.txt").is_none());
+    assert_eq!(
+        test.contents(&merged, "updated-by-ours.txt")?,
+        "ours update"
+    );
+    assert_eq!(
+        test.contents(&merged, "updated-by-theirs.txt")?,
+        "theirs update"
+    );
+    assert_eq!(test.contents(&merged, "conflict.txt")?, "theirs conflict");
+    assert_eq!(test.contents(&merged, "unchanged.txt")?, "base");
+    let merged_unchanged = test.node(&merged, "unchanged.txt").unwrap();
+    assert_eq!(merged_unchanged.content, unchanged.content);
+    assert_eq!(merged_unchanged.meta.mode, unchanged.meta.mode);
+    assert_eq!(merged_unchanged.meta.mtime, unchanged.meta.mtime);
+    assert_eq!(merged_unchanged.meta.uid, unchanged.meta.uid);
+    assert_eq!(merged_unchanged.meta.gid, unchanged.meta.gid);
+    assert_eq!(test.contents(&merged, "ours-added.txt")?, "ours addition");
+    assert_eq!(
+        test.contents(&merged, "theirs-added.txt")?,
+        "theirs addition"
+    );
+
+    let restored = tempfile::tempdir().unwrap();
+    test.restore(&merged, restored.path())?;
+    assert!(!restored.path().join("deleted-by-ours.txt").exists());
+    assert_eq!(
+        fs::read_to_string(restored.path().join("conflict.txt")).unwrap(),
+        "theirs conflict"
+    );
+    Ok(())
+}
+
+#[test]
+fn three_way_merge_reuses_nested_subtrees_and_symlinks() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("keep/nested/file.txt", "unchanged");
+    test.write("remove/file.txt", "deleted");
+    test.write("updated.txt", "base");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("keep/nested/file.txt", test.source.path().join("link")).unwrap();
+    let base = test.snapshot(0)?;
+    let kept = test.node(&base, "keep").unwrap();
+    let unchanged = test.node(&base, "keep/nested/file.txt").unwrap();
+
+    test.remove("remove");
+    test.write("updated.txt", "ours");
+    let ours = test.snapshot(1)?;
+    let theirs = test.snapshot(2)?;
+
+    let merged = merge(&test.repo, ours, theirs, Some(base))?;
+    test.refresh()?;
+    assert_eq!(test.node(&merged, "keep").unwrap().subtree, kept.subtree);
+    assert_eq!(
+        test.node(&merged, "keep/nested/file.txt").unwrap().content,
+        unchanged.content
+    );
+    assert!(test.node(&merged, "remove").is_none());
+    assert_eq!(test.contents(&merged, "updated.txt")?, "ours");
+    #[cfg(unix)]
+    assert!(matches!(
+        test.node(&merged, "link").unwrap().node_type,
+        rustic_core::repofile::NodeType::Symlink { .. }
+    ));
+    test.repo
+        .check_with_trees(rustic_core::CheckOptions::default(), vec![merged.tree])?;
+    Ok(())
+}

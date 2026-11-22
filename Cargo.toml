@@ -1,0 +1,16 @@
+[package]
+name = "restic_shared_fs"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+chrono = "0.4"
+rustic_core = { version = "0.7.3", default-features = false }
+
+[patch.crates-io]
+# Adds the minimal tree-writing API needed for virtual snapshots.
+rustic_core = { path = "rustic_core_tree_writer" }
+
+[dev-dependencies]
+rustic_backend = { version = "0.5", default-features = false }
+tempfile = "3"
