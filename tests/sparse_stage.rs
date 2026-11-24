@@ -1,0 +1,169 @@
+use std::{fs, path::Path};
+
+use restic_shared_fs::SparseStage;
+use rustic_backend::BackendOptions;
+use rustic_core::{
+    repofile::SnapshotFile, BackupOptions, ConfigOptions, FullIndex, IndexedStatus, KeyOptions,
+    LsOptions, NoProgressBars, OpenStatus, PathList, Repository, RepositoryBackends,
+    RepositoryOptions, RusticResult, SnapshotOptions,
+};
+use tempfile::TempDir;
+
+struct TestRepo {
+    _temp: TempDir,
+    source: TempDir,
+    repo: Repository<NoProgressBars, IndexedStatus<FullIndex, OpenStatus>>,
+    options: RepositoryOptions,
+    backends: RepositoryBackends,
+}
+
+impl TestRepo {
+    fn new() -> RusticResult<Self> {
+        let temp = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let options = RepositoryOptions::default().password("test").no_cache(true);
+        let backends = BackendOptions::default()
+            .repository(temp.path().join("repo").to_string_lossy())
+            .to_backends()?;
+        let repo = Repository::new(&options, &backends)?
+            .init(&KeyOptions::default(), &ConfigOptions::default())?
+            .to_indexed()?;
+        Ok(Self {
+            _temp: temp,
+            source,
+            repo,
+            options,
+            backends,
+        })
+    }
+
+    fn refresh(&mut self) -> RusticResult<()> {
+        self.repo = Repository::new(&self.options, &self.backends)?
+            .open()?
+            .to_indexed()?;
+        Ok(())
+    }
+
+    fn snapshot(&mut self) -> RusticResult<SnapshotFile> {
+        let snapshot = SnapshotOptions::default().to_snapshot()?;
+        let snapshot = self.repo.backup(
+            &BackupOptions::default()
+                .parent_opts(rustic_core::ParentOptions::default().force(true)),
+            &PathList::from_string(self.source.path().to_str().unwrap())?,
+            snapshot,
+        )?;
+        self.refresh()?;
+        Ok(snapshot)
+    }
+
+    fn write(&self, name: &str, contents: &str) {
+        let path = self.source.path().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    fn node(&self, snapshot: &SnapshotFile, path: &str) -> Option<rustic_core::repofile::Node> {
+        let root = self.repo.node_from_snapshot_and_path(snapshot, "").unwrap();
+        self.repo
+            .ls(&root, &LsOptions::default())
+            .unwrap()
+            .filter_map(Result::ok)
+            .find_map(|(candidate, node)| (candidate.ends_with(Path::new(path))).then_some(node))
+    }
+
+    fn contents(&self, snapshot: &SnapshotFile, path: &str) -> RusticResult<String> {
+        let node = self
+            .node(snapshot, path)
+            .expect("file missing from snapshot");
+        let mut contents = Vec::new();
+        self.repo.dump(&node, &mut contents)?;
+        Ok(String::from_utf8(contents).unwrap())
+    }
+}
+
+#[test]
+fn commit_adds_modifies_and_deletes_files() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("keep.txt", "keep");
+    test.write("modify.txt", "before");
+    test.write("delete.txt", "delete me");
+    test.write("dir/nested.txt", "nested");
+    let base = test.snapshot()?;
+
+    let staging = tempfile::tempdir().unwrap();
+    let stage = SparseStage::new(staging.path(), base.clone())?;
+
+    let added = staging.path().join("added.txt");
+    fs::write(&added, "added contents").unwrap();
+    stage.add("added.txt", &added)?;
+
+    let modified = staging.path().join("modified.txt");
+    fs::write(&modified, "after").unwrap();
+    stage.add("modify.txt", &modified)?;
+
+    stage.remove("delete.txt")?;
+    stage.remove("dir")?;
+
+    // Staged contents are readable before committing.
+    assert_eq!(stage.read(&test.repo, "added.txt")?, b"added contents");
+    assert_eq!(stage.read(&test.repo, "modify.txt")?, b"after");
+    assert_eq!(stage.read(&test.repo, "keep.txt")?, b"keep");
+
+    let committed = stage.commit(&test.repo)?;
+    test.refresh()?;
+
+    assert_eq!(test.contents(&committed, "added.txt")?, "added contents");
+    assert_eq!(test.contents(&committed, "modify.txt")?, "after");
+    assert_eq!(test.contents(&committed, "keep.txt")?, "keep");
+    assert!(test.node(&committed, "delete.txt").is_none());
+    assert!(test.node(&committed, "dir").is_none());
+    assert!(test.node(&committed, "dir/nested.txt").is_none());
+
+    // The base snapshot is untouched.
+    assert_eq!(test.contents(&base, "modify.txt")?, "before");
+    assert!(test.node(&base, "delete.txt").is_some());
+
+    // The new snapshot is stored in the repository and passes a check.
+    let stored = test.repo.get_snapshot_from_str(&committed.id.to_string(), |_| true)?;
+    assert_eq!(stored.tree, committed.tree);
+    test.repo
+        .check_with_trees(rustic_core::CheckOptions::default(), vec![committed.tree])?;
+    Ok(())
+}
+
+#[test]
+fn add_after_remove_restores_the_file() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    let base = test.snapshot()?;
+
+    let staging = tempfile::tempdir().unwrap();
+    let stage = SparseStage::new(staging.path(), base)?;
+
+    stage.remove("file.txt")?;
+    let replacement = staging.path().join("replacement.txt");
+    fs::write(&replacement, "replacement").unwrap();
+    stage.add("file.txt", &replacement)?;
+
+    let committed = stage.commit(&test.repo)?;
+    test.refresh()?;
+    assert_eq!(test.contents(&committed, "file.txt")?, "replacement");
+    Ok(())
+}
+
+#[test]
+fn rejects_absolute_and_parent_paths() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    let base = test.snapshot()?;
+
+    let staging = tempfile::tempdir().unwrap();
+    let stage = SparseStage::new(staging.path(), base)?;
+    let source = staging.path().join("source.txt");
+    fs::write(&source, "x").unwrap();
+
+    assert!(stage.add("/absolute.txt", &source).is_err());
+    assert!(stage.add("../escape.txt", &source).is_err());
+    assert!(stage.remove("a/../../escape.txt").is_err());
+    Ok(())
+}

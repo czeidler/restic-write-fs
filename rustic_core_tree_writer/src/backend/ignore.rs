@@ -311,6 +311,149 @@ impl LocalSource {
 
         Ok(Self { builder, save_opts })
     }
+
+    /// Builds the [`Node`] describing the given local path.
+    ///
+    /// This uses the same metadata mapping as a backup of this source, so the
+    /// resulting node can be inserted into a tree as-is. The path may be a
+    /// file, directory or symlink.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The local path to describe
+    ///
+    /// # Errors
+    ///
+    /// * If the metadata of the path could not be read.
+    pub fn node_for_path(&self, path: &Path) -> RusticResult<Node> {
+        let name = path.file_name().ok_or_else(|| {
+            RusticError::new(
+                ErrorKind::InvalidInput,
+                "Path `{path}` has no file name and cannot be stored as a node.",
+            )
+            .attach_context("path", path.display().to_string())
+        })?;
+        let meta = std::fs::symlink_metadata(path).map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to read metadata of `{path}`.",
+                err,
+            )
+            .attach_context("path", path.display().to_string())
+        })?;
+        let node_type = node_type_from_metadata(path, &meta)?;
+        let meta = metadata_from_fs(&meta, self.save_opts.with_atime, self.save_opts.ignore_devid);
+        Ok(Node::new_node(name, node_type, meta))
+    }
+}
+
+/// Derives the [`NodeType`] of a local path from its metadata.
+///
+/// # Errors
+///
+/// * If the symlink target could not be read.
+fn node_type_from_metadata(path: &Path, meta: &std::fs::Metadata) -> RusticResult<NodeType> {
+    let file_type = meta.file_type();
+    if file_type.is_dir() {
+        return Ok(NodeType::Dir);
+    }
+    if file_type.is_symlink() {
+        let target = read_link(path).map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to read symlink target of `{path}`.",
+                err,
+            )
+            .attach_context("path", path.display().to_string())
+        })?;
+        return Ok(NodeType::from_link(&target));
+    }
+    #[cfg(not(windows))]
+    {
+        if file_type.is_block_device() {
+            return Ok(NodeType::Dev {
+                device: MetadataExt::rdev(meta),
+            });
+        }
+        if file_type.is_char_device() {
+            return Ok(NodeType::Chardev {
+                device: MetadataExt::rdev(meta),
+            });
+        }
+        if file_type.is_fifo() {
+            return Ok(NodeType::Fifo);
+        }
+        if file_type.is_socket() {
+            return Ok(NodeType::Socket);
+        }
+    }
+    Ok(NodeType::File)
+}
+
+/// Builds the [`Metadata`] of a local path from its filesystem metadata.
+#[cfg(not(windows))]
+fn metadata_from_fs(meta: &std::fs::Metadata, with_atime: bool, ignore_devid: bool) -> Metadata {
+    let uid = meta.uid();
+    let gid = meta.gid();
+    let mtime = meta
+        .modified()
+        .ok()
+        .map(|t| DateTime::<Utc>::from(t).with_timezone(&Local));
+    let atime = if with_atime {
+        meta.accessed()
+            .ok()
+            .map(|t| DateTime::<Utc>::from(t).with_timezone(&Local))
+    } else {
+        mtime
+    };
+    let ctime = Utc
+        .timestamp_opt(meta.ctime(), meta.ctime_nsec() as u32)
+        .single()
+        .map(|dt| dt.with_timezone(&Local));
+
+    Metadata {
+        size: if meta.is_dir() { 0 } else { meta.len() },
+        mtime,
+        atime,
+        ctime,
+        mode: Some(mapper::map_mode_to_go(meta.mode())),
+        uid: Some(uid),
+        gid: Some(gid),
+        user: get_user_by_uid(uid),
+        group: get_group_by_gid(gid),
+        inode: meta.ino(),
+        device_id: if ignore_devid { 0 } else { meta.dev() },
+        links: if meta.is_dir() { 0 } else { meta.nlink() },
+        extended_attributes: Vec::new(),
+    }
+}
+
+/// Builds the [`Metadata`] of a local path from its filesystem metadata.
+#[cfg(windows)]
+fn metadata_from_fs(meta: &std::fs::Metadata, with_atime: bool, _ignore_devid: bool) -> Metadata {
+    let mtime = meta
+        .modified()
+        .ok()
+        .map(|t| DateTime::<Utc>::from(t).with_timezone(&Local));
+    let atime = if with_atime {
+        meta.accessed()
+            .ok()
+            .map(|t| DateTime::<Utc>::from(t).with_timezone(&Local))
+    } else {
+        mtime
+    };
+    let ctime = meta
+        .created()
+        .ok()
+        .map(|t| DateTime::<Utc>::from(t).with_timezone(&Local));
+
+    Metadata {
+        size: if meta.is_dir() { 0 } else { meta.len() },
+        mtime,
+        atime,
+        ctime,
+        ..Metadata::default()
+    }
 }
 
 #[derive(Debug)]

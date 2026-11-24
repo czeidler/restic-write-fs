@@ -1,0 +1,488 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Component, Path, PathBuf},
+};
+
+use rustic_core::{
+    repofile::{Metadata, Node, NodeType, SnapshotFile, SnapshotSummary},
+    DataId, ErrorKind, IndexedFull, LsOptions, ProgressBars, Repository, RusticError, RusticResult,
+};
+
+use crate::virtual_tree::VirtualTree;
+
+/// Allows to edit a snapshot without checking out the whole root tree.
+///
+/// Instead, only the added/modified and deleted files and directories are
+/// tracked. The snapshot itself is never modified; [`SparseStage::commit`]
+/// writes the changes into the repository and stores a new snapshot.
+pub struct SparseStage {
+    /// Base directory where files are stored.
+    ///
+    /// `{staging_directory}/files` contains the added or updated files, their
+    /// paths are preserved using subfolders, e.g.
+    /// `{staging_directory}/files/path/to/file`.
+    ///
+    /// `{staging_directory}/deleted` contains the deleted files and
+    /// directories, again preserving their paths.
+    staging_directory: PathBuf,
+
+    /// The restic snapshot this staging is based on.
+    snapshot: SnapshotFile,
+}
+
+impl SparseStage {
+    /// The subdirectory holding added and modified files.
+    const FILES: &'static str = "files";
+
+    /// The subdirectory holding deleted files and directories.
+    const DELETED: &'static str = "deleted";
+
+    /// Creates a new staging area based on `snapshot`.
+    ///
+    /// The staging directory is created if it does not exist yet.
+    ///
+    /// # Arguments
+    ///
+    /// * `staging_directory` - The directory used to store staged changes
+    /// * `snapshot` - The snapshot the changes are based on
+    ///
+    /// # Errors
+    ///
+    /// * If the staging directory could not be created.
+    pub fn new(staging_directory: impl Into<PathBuf>, snapshot: SnapshotFile) -> RusticResult<Self> {
+        let staging_directory = staging_directory.into();
+        for subdirectory in [Self::FILES, Self::DELETED] {
+            let path = staging_directory.join(subdirectory);
+            fs::create_dir_all(&path).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to create staging directory `{path}`.",
+                    err,
+                )
+                .attach_context("path", path.display().to_string())
+            })?;
+        }
+        Ok(Self {
+            staging_directory,
+            snapshot,
+        })
+    }
+
+    /// The snapshot this staging area is based on.
+    #[must_use]
+    pub const fn snapshot(&self) -> &SnapshotFile {
+        &self.snapshot
+    }
+
+    /// The directory holding added and modified files.
+    #[must_use]
+    pub fn files_directory(&self) -> PathBuf {
+        self.staging_directory.join(Self::FILES)
+    }
+
+    /// The directory holding deleted files and directories.
+    #[must_use]
+    pub fn deleted_directory(&self) -> PathBuf {
+        self.staging_directory.join(Self::DELETED)
+    }
+
+    /// Returns the local path where the staged version of `path` is stored.
+    ///
+    /// The file does not need to exist.
+    ///
+    /// # Errors
+    ///
+    /// * If `path` is not a valid relative snapshot path.
+    pub fn staged_path(&self, path: impl AsRef<Path>) -> RusticResult<PathBuf> {
+        Ok(self.files_directory().join(relative_path(path.as_ref())?))
+    }
+
+    /// Stages the local file `source` as `path` in the snapshot.
+    ///
+    /// The file is copied into the staging directory, so `source` may be
+    /// removed afterwards. Staging a path that was previously marked as
+    /// deleted removes the deletion marker.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The path within the snapshot
+    /// * `source` - The local file to add or update
+    ///
+    /// # Errors
+    ///
+    /// * If `path` is not a valid relative snapshot path.
+    /// * If the file could not be copied into the staging directory.
+    pub fn add(&self, path: impl AsRef<Path>, source: impl AsRef<Path>) -> RusticResult<()> {
+        let path = relative_path(path.as_ref())?;
+        let destination = self.files_directory().join(&path);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to create staging directory `{parent}`.",
+                    err,
+                )
+                .attach_context("path", parent.display().to_string())
+            })?;
+        }
+        fs::copy(source.as_ref(), &destination).map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to copy `{source}` into the staging directory.",
+                err,
+            )
+            .attach_context("source", source.as_ref().display().to_string())
+            .attach_context("destination", destination.display().to_string())
+        })?;
+        self.unmark_deleted(&path)
+    }
+
+    /// Stages the deletion of `path` from the snapshot.
+    ///
+    /// If `path` is a directory, the whole directory is deleted. A previously
+    /// staged addition of `path` is discarded.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The path within the snapshot to delete
+    ///
+    /// # Errors
+    ///
+    /// * If `path` is not a valid relative snapshot path.
+    /// * If the deletion marker could not be written.
+    pub fn remove(&self, path: impl AsRef<Path>) -> RusticResult<()> {
+        let path = relative_path(path.as_ref())?;
+        let staged = self.files_directory().join(&path);
+        if staged.is_dir() {
+            fs::remove_dir_all(&staged).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to discard staged directory `{staged}`.",
+                    err,
+                )
+                .attach_context("path", staged.display().to_string())
+            })?;
+        } else if staged.exists() {
+            fs::remove_file(&staged).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to discard staged file `{staged}`.",
+                    err,
+                )
+                .attach_context("path", staged.display().to_string())
+            })?;
+        }
+
+        let marker = self.deleted_directory().join(&path);
+        if let Some(parent) = marker.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to create staging directory `{parent}`.",
+                    err,
+                )
+                .attach_context("path", parent.display().to_string())
+            })?;
+        }
+        fs::write(&marker, b"").map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to write deletion marker `{marker}`.",
+                err,
+            )
+            .attach_context("path", marker.display().to_string())
+        })
+    }
+
+    /// Reads the staged version of `path`.
+    ///
+    /// If the file was added or modified, the staged contents are returned.
+    /// Otherwise the contents are read from the snapshot. Reading a path that
+    /// is marked as deleted or does not exist fails.
+    ///
+    /// # Arguments
+    ///
+    /// * `repo` - The repository containing the base snapshot
+    /// * `path` - The path within the snapshot
+    ///
+    /// # Errors
+    ///
+    /// * If `path` is not a valid relative snapshot path.
+    /// * If the file is marked as deleted or does not exist.
+    /// * If the file could not be read.
+    pub fn read<P, S>(&self, repo: &Repository<P, S>, path: impl AsRef<Path>) -> RusticResult<Vec<u8>>
+    where
+        P: ProgressBars,
+        S: IndexedFull,
+    {
+        let path = relative_path(path.as_ref())?;
+        if self.is_deleted(&path) {
+            return Err(RusticError::new(
+                ErrorKind::InvalidInput,
+                "File `{path}` is marked as deleted in the staging area.",
+            )
+            .attach_context("path", path.display().to_string()));
+        }
+
+        let staged = self.files_directory().join(&path);
+        if staged.is_file() {
+            return fs::read(&staged).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to read staged file `{staged}`.",
+                    err,
+                )
+                .attach_context("path", staged.display().to_string())
+            });
+        }
+
+        let node = self.snapshot_node(repo, &path)?;
+        let mut contents = Vec::new();
+        repo.dump(&node, &mut contents)?;
+        Ok(contents)
+    }
+
+    /// Writes all staged changes into the repository and stores a new snapshot.
+    ///
+    /// Added and modified files are chunked and stored as data blobs, deleted
+    /// paths are removed from the tree. Unchanged subtrees are reused, so only
+    /// the trees along the changed paths are written.
+    ///
+    /// # Arguments
+    ///
+    /// * `repo` - The repository to write to
+    ///
+    /// # Errors
+    ///
+    /// * If a staged file could not be read or written to the repository.
+    /// * If the new snapshot could not be saved.
+    ///
+    /// # Returns
+    ///
+    /// The newly saved snapshot.
+    pub fn commit<P, S>(&self, repo: &Repository<P, S>) -> RusticResult<SnapshotFile>
+    where
+        P: ProgressBars,
+        S: IndexedFull,
+    {
+        let mut summary = SnapshotSummary::default();
+        let mut nodes = self.base_nodes(repo)?;
+
+        for path in self.deleted_paths()? {
+            remove_path(&mut nodes, &path);
+        }
+
+        for path in self.staged_paths()? {
+            let local = self.files_directory().join(&path);
+            let node = self.file_node(repo, &local, &path, &mut summary)?;
+            remove_path(&mut nodes, &path);
+            nodes.insert(path, node);
+        }
+
+        let tree = VirtualTree::new(nodes)?.build(repo, &mut summary)?;
+
+        let mut snapshot = self.snapshot.clone();
+        snapshot.id = Default::default();
+        snapshot.original = Some(self.snapshot.id);
+        snapshot.parent = Some(self.snapshot.id);
+        snapshot.tree = tree;
+        snapshot.time = chrono::Local::now();
+        summary.backup_end = chrono::Local::now();
+        summary.backup_duration = (summary.backup_end - summary.backup_start)
+            .to_std()
+            .map_or(0.0, |duration| duration.as_secs_f64());
+        summary.total_duration = (summary.backup_end - snapshot.time)
+            .to_std()
+            .map_or(0.0, |duration| duration.as_secs_f64());
+        snapshot.summary = Some(summary);
+
+        repo.save_snapshot(snapshot)
+    }
+
+    /// Returns all nodes of the base snapshot keyed by their relative path.
+    fn base_nodes<P, S>(&self, repo: &Repository<P, S>) -> RusticResult<BTreeMap<PathBuf, Node>>
+    where
+        P: ProgressBars,
+        S: IndexedFull,
+    {
+        let root = repo.node_from_snapshot_and_path(&self.snapshot, "")?;
+        let mut nodes = BTreeMap::new();
+        for entry in repo.ls(&root, &LsOptions::default())? {
+            let (path, node) = entry?;
+            let relative = self.relative_to_root(&path);
+            if !relative.as_os_str().is_empty() {
+                nodes.insert(relative, node);
+            }
+        }
+        Ok(nodes)
+    }
+
+    /// Strips the snapshot's backup root from an absolute path.
+    fn relative_to_root(&self, path: &Path) -> PathBuf {
+        self.snapshot
+            .paths
+            .iter()
+            .filter_map(|root| {
+                path.strip_prefix(root)
+                    .or_else(|_| path.strip_prefix(root.trim_start_matches('/')))
+                    .ok()
+            })
+            .min_by_key(|path| path.components().count())
+            .unwrap_or(path)
+            .to_path_buf()
+    }
+
+    /// Returns the node of `path` from the base snapshot.
+    fn snapshot_node<P, S>(&self, repo: &Repository<P, S>, path: &Path) -> RusticResult<Node>
+    where
+        P: ProgressBars,
+        S: IndexedFull,
+    {
+        let root = repo.node_from_snapshot_and_path(&self.snapshot, "")?;
+        repo.ls(&root, &LsOptions::default())?
+            .filter_map(Result::ok)
+            .find_map(|(candidate, node)| (self.relative_to_root(&candidate) == path).then_some(node))
+            .ok_or_else(|| {
+                RusticError::new(ErrorKind::InvalidInput, "File `{path}` not found in snapshot.")
+                    .attach_context("path", path.display().to_string())
+            })
+    }
+
+    /// Builds the node for a staged file, storing its contents as data blobs.
+    fn file_node<P, S>(
+        &self,
+        repo: &Repository<P, S>,
+        local: &Path,
+        path: &Path,
+        summary: &mut SnapshotSummary,
+    ) -> RusticResult<Node>
+    where
+        P: ProgressBars,
+        S: IndexedFull,
+    {
+        let metadata = fs::metadata(local).map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to read metadata of staged file `{local}`.",
+                err,
+            )
+            .attach_context("path", local.display().to_string())
+        })?;
+        let file = fs::File::open(local).map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to open staged file `{local}`.",
+                err,
+            )
+            .attach_context("path", local.display().to_string())
+        })?;
+        let size = metadata.len();
+        let content: Vec<DataId> = repo.save_blobs(file, size, summary)?;
+
+        let name = path.file_name().ok_or_else(|| {
+            RusticError::new(
+                ErrorKind::InvalidInput,
+                "Staged path `{path}` has no file name.",
+            )
+            .attach_context("path", path.display().to_string())
+        })?;
+        let mut node = Node::new_node(name, NodeType::File, Metadata::default());
+        node.meta.size = size;
+        node.meta.mtime = metadata
+            .modified()
+            .ok()
+            .map(|time| chrono::DateTime::<chrono::Utc>::from(time).with_timezone(&chrono::Local));
+        node.content = Some(content);
+        Ok(node)
+    }
+
+    /// Returns the relative paths of all staged files.
+    fn staged_paths(&self) -> RusticResult<BTreeSet<PathBuf>> {
+        collect_paths(&self.files_directory())
+    }
+
+    /// Returns the relative paths of all deletion markers.
+    fn deleted_paths(&self) -> RusticResult<BTreeSet<PathBuf>> {
+        collect_paths(&self.deleted_directory())
+    }
+
+    /// Returns whether `path` is marked as deleted.
+    fn is_deleted(&self, path: &Path) -> bool {
+        self.deleted_directory().join(path).exists()
+    }
+
+    /// Removes the deletion marker for `path`, if any.
+    fn unmark_deleted(&self, path: &Path) -> RusticResult<()> {
+        let marker = self.deleted_directory().join(path);
+        if marker.exists() {
+            fs::remove_file(&marker).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to remove deletion marker `{marker}`.",
+                    err,
+                )
+                .attach_context("path", marker.display().to_string())
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Validates and normalizes a relative snapshot path.
+fn relative_path(path: &Path) -> RusticResult<PathBuf> {
+    if path.as_os_str().is_empty()
+        || !path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return Err(RusticError::new(
+            ErrorKind::InvalidInput,
+            "Staged paths must be relative and contain only normal components.",
+        )
+        .attach_context("path", path.display().to_string()));
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Removes `path` and everything below it from `nodes`.
+fn remove_path(nodes: &mut BTreeMap<PathBuf, Node>, path: &Path) {
+    nodes.remove(path);
+    nodes.retain(|candidate, _| !candidate.starts_with(path));
+}
+
+/// Collects all files below `directory` as paths relative to it.
+fn collect_paths(directory: &Path) -> RusticResult<BTreeSet<PathBuf>> {
+    let mut paths = BTreeSet::new();
+    if !directory.exists() {
+        return Ok(paths);
+    }
+    let mut stack = vec![directory.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let entries = fs::read_dir(&current).map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to read staging directory `{current}`.",
+                err,
+            )
+            .attach_context("path", current.display().to_string())
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to read entry of staging directory `{current}`.",
+                    err,
+                )
+                .attach_context("path", current.display().to_string())
+            })?;
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if let Ok(relative) = path.strip_prefix(directory) {
+                paths.insert(relative.to_path_buf());
+            }
+        }
+    }
+    Ok(paths)
+}

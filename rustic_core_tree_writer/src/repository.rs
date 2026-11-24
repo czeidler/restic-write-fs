@@ -27,7 +27,7 @@ use crate::{
     },
     blob::{
         tree::{FindMatches, FindNode, NodeStreamer, TreeId, TreeStreamerOptions as LsOptions},
-        BlobId, BlobType, PackedId,
+        BlobId, BlobType, DataId, PackedId,
     },
     commands::{
         self,
@@ -1845,6 +1845,31 @@ impl<P: ProgressBars, S: IndexedTree> Repository<P, S> {
         summary: &mut SnapshotSummary,
     ) -> RusticResult<Vec<TreeId>> {
         commands::merge::save_trees(self, trees, summary)
+    }
+
+    /// Saves the given data as chunked data blobs and returns the content ids.
+    ///
+    /// This is the counterpart of [`Repository::save_trees`] for file contents:
+    /// it allows to add single files to the repository without running a full
+    /// backup. The data is chunked with the repository's chunker polynomial and
+    /// blobs already present in the index are not written again.
+    ///
+    /// # Arguments
+    ///
+    /// * `data` - The reader providing the file contents
+    /// * `size` - The size of the data in bytes
+    /// * `summary` - The summary to update
+    ///
+    /// # Errors
+    ///
+    /// * If the data could not be read or written to the repository.
+    pub fn save_blobs(
+        &self,
+        data: impl std::io::Read + Send,
+        size: u64,
+        summary: &mut SnapshotSummary,
+    ) -> RusticResult<Vec<DataId>> {
+        commands::merge::save_blobs(self, data, size, summary)
     }
 
     /// Saves a snapshot and returns it with its repository ID.

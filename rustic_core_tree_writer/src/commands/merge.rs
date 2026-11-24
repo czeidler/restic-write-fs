@@ -1,16 +1,20 @@
 //! `merge` subcommand
 
 use std::cmp::Ordering;
+use std::io::Read;
 
 use chrono::Local;
+use rustic_cdc::Rabin64;
 
 use crate::{
     backend::{decrypt::DecryptWriteBackend, node::Node},
     blob::{
         packer::Packer,
         tree::{self, Tree, TreeId},
-        BlobId, BlobType,
+        BlobId, BlobType, DataId,
     },
+    chunker::ChunkIter,
+    crypto::hasher::hash,
     error::{ErrorKind, RusticError, RusticResult},
     index::{indexer::Indexer, ReadIndex},
     progress::{Progress, ProgressBars},
@@ -113,6 +117,52 @@ pub fn save_trees<P: ProgressBars, S: IndexedTree>(
     indexer.write().unwrap().finalize()?;
     stats.apply(summary, BlobType::Tree);
     Ok(ids)
+}
+
+/// Saves the given data as chunked data blobs, returning the content ids.
+///
+/// The data is chunked using the repository's chunker polynomial, identical to
+/// how the archiver stores file contents. Blobs already contained in the index
+/// are not written again.
+pub fn save_blobs<P: ProgressBars, S: IndexedTree>(
+    repo: &Repository<P, S>,
+    data: impl Read + Send,
+    size: u64,
+    summary: &mut SnapshotSummary,
+) -> RusticResult<Vec<DataId>> {
+    let rabin = Rabin64::new_with_polynom(6, &repo.config().poly()?);
+    let size_hint = usize::try_from(size).map_err(|err| {
+        RusticError::with_source(
+            ErrorKind::Internal,
+            "Failed to convert data size `{size}` to usize.",
+            err,
+        )
+        .attach_context("size", size.to_string())
+    })?;
+
+    let indexer = Indexer::new(repo.dbe().clone()).into_shared();
+    let packer = Packer::new(
+        repo.dbe().clone(),
+        BlobType::Data,
+        indexer.clone(),
+        repo.config(),
+        repo.index().total_size(BlobType::Data),
+    )?;
+
+    let mut content = Vec::new();
+    for chunk in ChunkIter::new(data, size_hint, rabin) {
+        let chunk = chunk?;
+        let id = DataId::from(hash(&chunk));
+        if !repo.index().has_data(&id) {
+            packer.add(chunk.into(), BlobId::from(*id))?;
+        }
+        content.push(id);
+    }
+
+    let stats = packer.finalize()?;
+    indexer.write().unwrap().finalize()?;
+    stats.apply(summary, BlobType::Data);
+    Ok(content)
 }
 
 /// Merges the given trees into a new tree.
