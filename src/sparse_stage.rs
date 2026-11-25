@@ -307,7 +307,15 @@ impl SparseStage {
         snapshot.summary = Some(summary);
 
         repo.save_snapshots(vec![snapshot.clone()])?;
-        Ok(snapshot)
+        let insert_snapshot = repo
+            .get_matching_snapshots(|s| s.time == snapshot.time)?
+            .first()
+            .ok_or(RusticError::new(
+                ErrorKind::Internal,
+                "Inserted snapshot not found",
+            ))?
+            .clone();
+        Ok(insert_snapshot)
     }
 
     /// Returns all nodes of the base snapshot keyed by their relative path.
