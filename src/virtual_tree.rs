@@ -5,7 +5,8 @@ use std::{
 
 use rustic_core::{
     repofile::{Node, NodeType, SnapshotSummary, Tree},
-    ErrorKind, IndexedFull, ProgressBars, Repository, RusticError, RusticResult, TreeId,
+    shared_fs::save_trees,
+    ErrorKind, IndexedTree, Open, Repository, RusticError, RusticResult, TreeId,
 };
 
 /// A virtual directory whose children refer to existing repository blobs.
@@ -76,15 +77,11 @@ impl VirtualTree {
         Ok(())
     }
 
-    pub(crate) fn build<P, S>(
+    pub(crate) fn build<S: Open + IndexedTree>(
         self,
-        repo: &Repository<P, S>,
+        repo: &Repository<S>,
         summary: &mut SnapshotSummary,
-    ) -> RusticResult<TreeId>
-    where
-        P: ProgressBars,
-        S: IndexedFull,
-    {
+    ) -> RusticResult<TreeId> {
         let mut paths: Vec<_> = self.directories.keys().cloned().collect();
         paths.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
         let mut subtree_ids = BTreeMap::new();
@@ -104,7 +101,7 @@ impl VirtualTree {
                     node
                 })
                 .collect();
-            nodes.sort_by_key(Node::name);
+            nodes.sort_by(|a, b| a.name().cmp(&b.name()));
 
             let unchanged = match directory.original {
                 Some(id) => {
@@ -127,7 +124,7 @@ impl VirtualTree {
             }
         }
 
-        let saved = repo.save_trees(changed_trees, summary)?;
+        let saved = save_trees(repo, changed_trees, summary)?;
         for (path, id) in changed_paths.into_iter().zip(saved) {
             subtree_ids.insert(path, id);
         }

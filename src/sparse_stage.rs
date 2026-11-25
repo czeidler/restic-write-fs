@@ -5,8 +5,11 @@ use std::{
 };
 
 use rustic_core::{
+    jiff::{Timestamp, Unit, Zoned},
     repofile::{Metadata, Node, NodeType, SnapshotFile, SnapshotSummary},
-    DataId, ErrorKind, IndexedFull, LsOptions, ProgressBars, Repository, RusticError, RusticResult,
+    shared_fs::save_blobs,
+    DataId, ErrorKind, IndexedFull, IndexedTree, LsOptions, Open, Repository, RusticError,
+    RusticResult,
 };
 
 use crate::virtual_tree::VirtualTree;
@@ -50,7 +53,10 @@ impl SparseStage {
     /// # Errors
     ///
     /// * If the staging directory could not be created.
-    pub fn new(staging_directory: impl Into<PathBuf>, snapshot: SnapshotFile) -> RusticResult<Self> {
+    pub fn new(
+        staging_directory: impl Into<PathBuf>,
+        snapshot: SnapshotFile,
+    ) -> RusticResult<Self> {
         let staging_directory = staging_directory.into();
         for subdirectory in [Self::FILES, Self::DELETED] {
             let path = staging_directory.join(subdirectory);
@@ -211,11 +217,11 @@ impl SparseStage {
     /// * If `path` is not a valid relative snapshot path.
     /// * If the file is marked as deleted or does not exist.
     /// * If the file could not be read.
-    pub fn read<P, S>(&self, repo: &Repository<P, S>, path: impl AsRef<Path>) -> RusticResult<Vec<u8>>
-    where
-        P: ProgressBars,
-        S: IndexedFull,
-    {
+    pub fn read<S: IndexedFull>(
+        &self,
+        repo: &Repository<S>,
+        path: impl AsRef<Path>,
+    ) -> RusticResult<Vec<u8>> {
         let path = relative_path(path.as_ref())?;
         if self.is_deleted(&path) {
             return Err(RusticError::new(
@@ -261,11 +267,10 @@ impl SparseStage {
     /// # Returns
     ///
     /// The newly saved snapshot.
-    pub fn commit<P, S>(&self, repo: &Repository<P, S>) -> RusticResult<SnapshotFile>
-    where
-        P: ProgressBars,
-        S: IndexedFull,
-    {
+    pub fn commit<S: Open + IndexedTree>(
+        &self,
+        repo: &Repository<S>,
+    ) -> RusticResult<SnapshotFile> {
         let mut summary = SnapshotSummary::default();
         let mut nodes = self.base_nodes(repo)?;
 
@@ -287,25 +292,29 @@ impl SparseStage {
         snapshot.original = Some(self.snapshot.id);
         snapshot.parent = Some(self.snapshot.id);
         snapshot.tree = tree;
-        snapshot.time = chrono::Local::now();
-        summary.backup_end = chrono::Local::now();
-        summary.backup_duration = (summary.backup_end - summary.backup_start)
-            .to_std()
-            .map_or(0.0, |duration| duration.as_secs_f64());
-        summary.total_duration = (summary.backup_end - snapshot.time)
-            .to_std()
-            .map_or(0.0, |duration| duration.as_secs_f64());
+        snapshot.time = Zoned::now();
+        summary.backup_end = Zoned::now();
+        summary.backup_duration = summary
+            .backup_end
+            .since(&summary.backup_start)
+            .and_then(|span| span.total(Unit::Second))
+            .unwrap_or_default();
+        summary.total_duration = summary
+            .backup_end
+            .since(&snapshot.time)
+            .and_then(|span| span.total(Unit::Second))
+            .unwrap_or_default();
         snapshot.summary = Some(summary);
 
-        repo.save_snapshot(snapshot)
+        repo.save_snapshots(vec![snapshot.clone()])?;
+        Ok(snapshot)
     }
 
     /// Returns all nodes of the base snapshot keyed by their relative path.
-    fn base_nodes<P, S>(&self, repo: &Repository<P, S>) -> RusticResult<BTreeMap<PathBuf, Node>>
-    where
-        P: ProgressBars,
-        S: IndexedFull,
-    {
+    fn base_nodes<S: IndexedTree>(
+        &self,
+        repo: &Repository<S>,
+    ) -> RusticResult<BTreeMap<PathBuf, Node>> {
         let root = repo.node_from_snapshot_and_path(&self.snapshot, "")?;
         let mut nodes = BTreeMap::new();
         for entry in repo.ls(&root, &LsOptions::default())? {
@@ -334,33 +343,34 @@ impl SparseStage {
     }
 
     /// Returns the node of `path` from the base snapshot.
-    fn snapshot_node<P, S>(&self, repo: &Repository<P, S>, path: &Path) -> RusticResult<Node>
-    where
-        P: ProgressBars,
-        S: IndexedFull,
-    {
+    fn snapshot_node<S: IndexedTree>(
+        &self,
+        repo: &Repository<S>,
+        path: &Path,
+    ) -> RusticResult<Node> {
         let root = repo.node_from_snapshot_and_path(&self.snapshot, "")?;
         repo.ls(&root, &LsOptions::default())?
             .filter_map(Result::ok)
-            .find_map(|(candidate, node)| (self.relative_to_root(&candidate) == path).then_some(node))
+            .find_map(|(candidate, node)| {
+                (self.relative_to_root(&candidate) == path).then_some(node)
+            })
             .ok_or_else(|| {
-                RusticError::new(ErrorKind::InvalidInput, "File `{path}` not found in snapshot.")
-                    .attach_context("path", path.display().to_string())
+                RusticError::new(
+                    ErrorKind::InvalidInput,
+                    "File `{path}` not found in snapshot.",
+                )
+                .attach_context("path", path.display().to_string())
             })
     }
 
     /// Builds the node for a staged file, storing its contents as data blobs.
-    fn file_node<P, S>(
+    fn file_node<S: IndexedTree>(
         &self,
-        repo: &Repository<P, S>,
+        repo: &Repository<S>,
         local: &Path,
         path: &Path,
         summary: &mut SnapshotSummary,
-    ) -> RusticResult<Node>
-    where
-        P: ProgressBars,
-        S: IndexedFull,
-    {
+    ) -> RusticResult<Node> {
         let metadata = fs::metadata(local).map_err(|err| {
             RusticError::with_source(
                 ErrorKind::InputOutput,
@@ -378,7 +388,7 @@ impl SparseStage {
             .attach_context("path", local.display().to_string())
         })?;
         let size = metadata.len();
-        let content: Vec<DataId> = repo.save_blobs(file, size, summary)?;
+        let content: Vec<DataId> = save_blobs(repo, file, size, summary)?;
 
         let name = path.file_name().ok_or_else(|| {
             RusticError::new(
@@ -392,7 +402,9 @@ impl SparseStage {
         node.meta.mtime = metadata
             .modified()
             .ok()
-            .map(|time| chrono::DateTime::<chrono::Utc>::from(time).with_timezone(&chrono::Local));
+            .map(|time| Timestamp::try_from(time).ok())
+            .flatten();
+
         node.content = Some(content);
         Ok(node)
     }

@@ -3,43 +3,54 @@ use std::{fs, path::Path};
 use restic_shared_fs::SparseStage;
 use rustic_backend::BackendOptions;
 use rustic_core::{
-    repofile::SnapshotFile, BackupOptions, ConfigOptions, FullIndex, IndexedStatus, KeyOptions,
-    LsOptions, NoProgressBars, OpenStatus, PathList, Repository, RepositoryBackends,
-    RepositoryOptions, RusticResult, SnapshotOptions,
+    repofile::{MasterKey, SnapshotFile},
+    BackupOptions, ConfigOptions, Credentials, IndexedFullStatus, KeyOptions, LsOptions, PathList,
+    Repository, RepositoryBackends, RepositoryOptions, RusticResult, SnapshotOptions,
 };
 use tempfile::TempDir;
 
 struct TestRepo {
     _temp: TempDir,
     source: TempDir,
-    repo: Repository<NoProgressBars, IndexedStatus<FullIndex, OpenStatus>>,
+    repo: Repository<IndexedFullStatus>,
     options: RepositoryOptions,
     backends: RepositoryBackends,
+    credentials: Credentials,
 }
 
 impl TestRepo {
     fn new() -> RusticResult<Self> {
         let temp = tempfile::tempdir().unwrap();
         let source = tempfile::tempdir().unwrap();
-        let options = RepositoryOptions::default().password("test").no_cache(true);
+        let credentials = Credentials::Masterkey(MasterKey::new());
         let backends = BackendOptions::default()
-            .repository(temp.path().join("repo").to_string_lossy())
-            .to_backends()?;
-        let repo = Repository::new(&options, &backends)?
-            .init(&KeyOptions::default(), &ConfigOptions::default())?
-            .to_indexed()?;
+            .repository(temp.path().to_str().unwrap())
+            .to_backends()
+            .unwrap();
+
+        let options = RepositoryOptions::default();
+        let key_opts = KeyOptions::default();
+        let config_opts = ConfigOptions::default();
+        let repo = Repository::new(&options, &backends)
+            .unwrap()
+            .init(&credentials, &key_opts, &config_opts)
+            .unwrap()
+            .to_indexed()
+            .unwrap();
+
         Ok(Self {
             _temp: temp,
             source,
             repo,
             options,
             backends,
+            credentials,
         })
     }
 
     fn refresh(&mut self) -> RusticResult<()> {
         self.repo = Repository::new(&self.options, &self.backends)?
-            .open()?
+            .open(&self.credentials)?
             .to_indexed()?;
         Ok(())
     }
@@ -124,7 +135,9 @@ fn commit_adds_modifies_and_deletes_files() -> RusticResult<()> {
     assert!(test.node(&base, "delete.txt").is_some());
 
     // The new snapshot is stored in the repository and passes a check.
-    let stored = test.repo.get_snapshot_from_str(&committed.id.to_string(), |_| true)?;
+    let stored = test
+        .repo
+        .get_snapshot_from_str(&committed.id.to_string(), |_| true)?;
     assert_eq!(stored.tree, committed.tree);
     test.repo
         .check_with_trees(rustic_core::CheckOptions::default(), vec![committed.tree])?;

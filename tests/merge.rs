@@ -1,53 +1,65 @@
-use std::{fs, path::Path};
+use std::{fs, path::Path, time::Duration};
 
-use chrono::{Duration, Local};
 use restic_shared_fs::merge;
 use rustic_backend::BackendOptions;
 use rustic_core::{
-    repofile::SnapshotFile, BackupOptions, ConfigOptions, FullIndex, IndexedStatus, KeyOptions,
-    LocalDestination, LsOptions, NoProgressBars, OpenStatus, PathList, Repository,
-    RepositoryBackends, RepositoryOptions, RestoreOptions, RusticResult, SnapshotOptions,
+    jiff::Zoned,
+    repofile::{MasterKey, SnapshotFile},
+    BackupOptions, ConfigOptions, Credentials, IndexedFullStatus, KeyOptions, LocalDestination,
+    LsOptions, PathList, Repository, RepositoryBackends, RepositoryOptions, RestoreOptions,
+    RusticResult, SnapshotOptions,
 };
 use tempfile::TempDir;
 
 struct TestRepo {
     _temp: TempDir,
     source: TempDir,
-    repo: Repository<NoProgressBars, IndexedStatus<FullIndex, OpenStatus>>,
+    repo: Repository<IndexedFullStatus>,
     options: RepositoryOptions,
     backends: RepositoryBackends,
+    credentials: Credentials,
 }
 
 impl TestRepo {
     fn new() -> RusticResult<Self> {
         let temp = tempfile::tempdir().unwrap();
         let source = tempfile::tempdir().unwrap();
-        let options = RepositoryOptions::default().password("test").no_cache(true);
+        let credentials = Credentials::Masterkey(MasterKey::new());
         let backends = BackendOptions::default()
-            .repository(temp.path().join("repo").to_string_lossy())
-            .to_backends()?;
-        let repo = Repository::new(&options, &backends)?
-            .init(&KeyOptions::default(), &ConfigOptions::default())?
-            .to_indexed()?;
+            .repository(temp.path().to_str().unwrap())
+            .to_backends()
+            .unwrap();
+
+        let options = RepositoryOptions::default();
+        let key_opts = KeyOptions::default();
+        let config_opts = ConfigOptions::default();
+        let repo = Repository::new(&options, &backends)
+            .unwrap()
+            .init(&credentials, &key_opts, &config_opts)
+            .unwrap()
+            .to_indexed()
+            .unwrap();
+
         Ok(Self {
             _temp: temp,
             source,
             repo,
             options,
             backends,
+            credentials,
         })
     }
 
     fn refresh(&mut self) -> RusticResult<()> {
         self.repo = Repository::new(&self.options, &self.backends)?
-            .open()?
+            .open(&self.credentials)?
             .to_indexed()?;
         Ok(())
     }
 
-    fn snapshot_at(&self, source: &Path, time_offset: i64) -> RusticResult<SnapshotFile> {
+    fn snapshot_at(&self, source: &Path, time_offset: u64) -> RusticResult<SnapshotFile> {
         let snapshot = SnapshotOptions::default()
-            .time(Local::now() - Duration::hours(1) + Duration::seconds(time_offset))
+            .time(Zoned::now() - Duration::from_hours(1) + Duration::from_secs(time_offset))
             .to_snapshot()?;
         self.repo.backup(
             &BackupOptions::default()
@@ -57,7 +69,7 @@ impl TestRepo {
         )
     }
 
-    fn snapshot(&mut self, time_offset: i64) -> RusticResult<SnapshotFile> {
+    fn snapshot(&mut self, time_offset: u64) -> RusticResult<SnapshotFile> {
         let snapshot = self.snapshot_at(self.source.path(), time_offset)?;
         self.refresh()?;
         Ok(snapshot)

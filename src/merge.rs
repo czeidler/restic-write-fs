@@ -4,8 +4,9 @@ use std::{
 };
 
 use rustic_core::{
+    jiff::{Unit, Zoned},
     repofile::{Node, SnapshotFile, SnapshotSummary},
-    IndexedFull, LsOptions, ProgressBars, Repository, RusticResult, SnapshotOptions,
+    IndexedTree, LsOptions, Repository, RusticResult, SnapshotOptions,
 };
 
 use crate::virtual_tree::VirtualTree;
@@ -20,16 +21,12 @@ use crate::virtual_tree::VirtualTree;
 /// include all three snapshots and must not change while the merge is running.
 /// Three-way merges construct new tree objects directly, reusing existing
 /// file blobs and unchanged subtrees.
-pub fn merge<P, S>(
-    repo: &Repository<P, S>,
+pub fn merge<S: IndexedTree>(
+    repo: &Repository<S>,
     ours: SnapshotFile,
     theirs: SnapshotFile,
     base: Option<SnapshotFile>,
-) -> RusticResult<SnapshotFile>
-where
-    P: ProgressBars,
-    S: IndexedFull,
-{
+) -> RusticResult<SnapshotFile> {
     match base {
         None => {
             let result = result_snapshot(&ours, &theirs)?;
@@ -44,16 +41,12 @@ where
     }
 }
 
-fn merge_three_way<P, S>(
-    repo: &Repository<P, S>,
+fn merge_three_way<S: IndexedTree>(
+    repo: &Repository<S>,
     ours: SnapshotFile,
     theirs: SnapshotFile,
     base: SnapshotFile,
-) -> RusticResult<SnapshotFile>
-where
-    P: ProgressBars,
-    S: IndexedFull,
-{
+) -> RusticResult<SnapshotFile> {
     let our_nodes = flatten(repo, &ours)?;
     let their_nodes = flatten(repo, &theirs)?;
     let base_nodes = flatten(repo, &base)?;
@@ -88,20 +81,23 @@ where
     let tree = VirtualTree::new(selected)?;
     let mut summary = SnapshotSummary::default();
     result.tree = tree.build(repo, &mut summary)?;
-    summary.backup_end = chrono::Local::now();
-    summary.backup_duration = (summary.backup_end - summary.backup_start)
-        .to_std()
-        .map_or(0.0, |duration| duration.as_secs_f64());
-    summary.total_duration = (summary.backup_end - result.time)
-        .to_std()
-        .map_or(0.0, |duration| duration.as_secs_f64());
+    summary.backup_end = Zoned::now();
+    summary.backup_duration = summary
+        .backup_end
+        .since(&summary.backup_start)
+        .and_then(|span| span.total(Unit::Second))
+        .unwrap_or_default();
+    summary.total_duration = (summary.backup_end.since(&result.time))
+        .and_then(|span| span.total(Unit::Second))
+        .unwrap_or_default();
     result.summary = Some(summary);
-    repo.save_snapshot(result)
+    repo.save_snapshots(vec![result.clone()])?;
+    Ok(result)
 }
 
 fn result_snapshot(ours: &SnapshotFile, theirs: &SnapshotFile) -> RusticResult<SnapshotFile> {
     let mut result = SnapshotOptions::default().to_snapshot()?;
-    result.time = ours.time.max(theirs.time);
+    result.time = ours.time.clone().max(theirs.time.clone());
     result.hostname.clone_from(&ours.hostname);
     result.username.clone_from(&ours.username);
     result.uid = ours.uid;
@@ -113,14 +109,10 @@ fn result_snapshot(ours: &SnapshotFile, theirs: &SnapshotFile) -> RusticResult<S
     Ok(result)
 }
 
-fn flatten<P, S>(
-    repo: &Repository<P, S>,
+fn flatten<S: IndexedTree>(
+    repo: &Repository<S>,
     snapshot: &SnapshotFile,
-) -> RusticResult<BTreeMap<PathBuf, Node>>
-where
-    P: ProgressBars,
-    S: IndexedFull,
-{
+) -> RusticResult<BTreeMap<PathBuf, Node>> {
     let root = repo.node_from_snapshot_and_path(snapshot, "")?;
     let mut nodes = BTreeMap::new();
     for entry in repo.ls(&root, &LsOptions::default())? {
