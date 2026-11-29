@@ -183,7 +183,7 @@ impl<'a, S: Open + IndexedTree> TreeEditor<'a, S> {
 fn invalid_path(path: &Path) -> Box<RusticError> {
     RusticError::new(
         ErrorKind::InvalidInput,
-        "Virtual tree paths must be relative and contain only normal components",
+        "TreeEditor: Virtual tree paths must be relative and contain only normal components",
     )
     .attach_context("path", path.display().to_string())
 }
