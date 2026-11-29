@@ -110,9 +110,7 @@ impl VirtualTree {
                         && original
                             .into_iter()
                             .zip(nodes.iter())
-                            .all(|(original, new)| {
-                                crate::merge::nodes_equal(Some(&original), Some(new))
-                            })
+                            .all(|(original, new)| crate::merge::nodes_equal(&original, new))
                 }
                 None => false,
             };

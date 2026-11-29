@@ -1,4 +1,9 @@
-use std::{fs, path::Path, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    str::FromStr,
+    time::Duration,
+};
 
 use restic_shared_fs::merge;
 use rustic_backend::BackendOptions;
@@ -63,7 +68,8 @@ impl TestRepo {
             .to_snapshot()?;
         self.repo.backup(
             &BackupOptions::default()
-                .parent_opts(rustic_core::ParentOptions::default().force(true)),
+                .parent_opts(rustic_core::ParentOptions::default().force(true))
+                .as_path(PathBuf::from_str("/").unwrap()),
             &PathList::from_string(source.to_str().unwrap())?,
             snapshot,
         )
@@ -159,10 +165,7 @@ fn three_way_merge_covers_additions_deletions_and_updates() -> RusticResult<()> 
     // Create theirs independently so recreating base files does not alter their metadata.
     let their_source = tempfile::tempdir().unwrap();
     test.restore(&base, their_source.path())?;
-    let their_root = their_source
-        .path()
-        .join("tmp")
-        .join(test.source.path().file_name().unwrap());
+    let their_root = their_source.path();
     fs::remove_file(their_root.join("deleted-by-theirs.txt")).unwrap();
     fs::write(their_root.join("updated-by-theirs.txt"), "theirs update").unwrap();
     fs::write(their_root.join("conflict.txt"), "theirs conflict").unwrap();

@@ -1,15 +1,11 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
-};
+use std::{collections::HashSet, ffi::OsStr};
 
 use rustic_core::{
     jiff::{Unit, Zoned},
-    repofile::{Node, SnapshotFile, SnapshotSummary},
-    IndexedTree, LsOptions, Repository, RusticResult, SnapshotOptions,
+    repofile::{Metadata, Node, NodeType, SnapshotFile, SnapshotSummary, Tree},
+    shared_fs::save_trees,
+    ErrorKind, IndexedTree, Repository, RusticError, RusticResult, SnapshotOptions, TreeId,
 };
-
-use crate::virtual_tree::VirtualTree;
 
 /// Merges two snapshots, optionally relative to their common base snapshot.
 ///
@@ -37,50 +33,29 @@ pub fn merge<S: IndexedTree>(
             };
             repo.merge_snapshots(&snapshots, &|_, _| std::cmp::Ordering::Equal, result)
         }
-        Some(base) => merge_three_way(repo, ours, theirs, base),
+        Some(base) => three_way_merge(repo, ours, theirs, base),
     }
 }
 
-fn merge_three_way<S: IndexedTree>(
+fn three_way_merge<S: IndexedTree>(
     repo: &Repository<S>,
     ours: SnapshotFile,
     theirs: SnapshotFile,
     base: SnapshotFile,
 ) -> RusticResult<SnapshotFile> {
-    let our_nodes = flatten(repo, &ours)?;
-    let their_nodes = flatten(repo, &theirs)?;
-    let base_nodes = flatten(repo, &base)?;
-    let paths: BTreeSet<_> = our_nodes
-        .keys()
-        .chain(their_nodes.keys())
-        .chain(base_nodes.keys())
-        .cloned()
-        .collect();
+    let mut summary = SnapshotSummary::default();
 
-    let ours_wins = ours.time >= theirs.time;
-    let mut selected = BTreeMap::new();
-    for path in paths {
-        let our = our_nodes.get(&path);
-        let their = their_nodes.get(&path);
-        let base = base_nodes.get(&path);
-
-        let our_changed = !nodes_equal(our, base);
-        let their_changed = !nodes_equal(their, base);
-        let choice = match (our_changed, their_changed) {
-            (true, false) => our,
-            (false, true) => their,
-            (true, true) | (false, false) if ours_wins => our,
-            _ => their,
-        };
-        if let Some(node) = choice {
-            selected.insert(path, node.clone());
-        }
-    }
+    let tree_id = three_way_merge_trees(
+        repo,
+        &ours.tree,
+        &theirs.tree,
+        &base.tree,
+        ours.time >= theirs.time,
+        &mut summary,
+    )?;
 
     let mut result = result_snapshot(&ours, &theirs)?;
-    let tree = VirtualTree::new(selected)?;
-    let mut summary = SnapshotSummary::default();
-    result.tree = tree.build(repo, &mut summary)?;
+    result.tree = tree_id;
     summary.backup_end = Zoned::now();
     summary.backup_duration = summary
         .backup_end
@@ -93,6 +68,214 @@ fn merge_three_way<S: IndexedTree>(
     result.summary = Some(summary);
     repo.save_snapshots(vec![result.clone()])?;
     Ok(result)
+}
+
+pub fn three_way_merge_trees<S: IndexedTree>(
+    repo: &Repository<S>,
+    ours: &TreeId,
+    theirs: &TreeId,
+    base: &TreeId,
+    prefer_ours: bool,
+    summary: &mut SnapshotSummary,
+) -> RusticResult<TreeId> {
+    let ours_tree = repo.get_tree(ours)?;
+    let theirs_tree = repo.get_tree(theirs)?;
+    let base_tree = repo.get_tree(base)?;
+
+    let all_keys: Vec<String> = ours_tree
+        .nodes
+        .iter()
+        .map(|node| node.name.clone())
+        .chain(theirs_tree.nodes.iter().map(|node| node.name.clone()))
+        .fold(HashSet::<String>::new(), |mut set, value| {
+            set.insert(value);
+            set
+        })
+        .into_iter()
+        .collect();
+    let mut result = Tree { nodes: vec![] };
+    for key in all_keys {
+        let merged = three_way_merge_node(
+            repo,
+            &OsStr::new(&key),
+            ours_tree.nodes.iter().find(|n| n.name == key),
+            theirs_tree.nodes.iter().find(|n| n.name == key),
+            base_tree.nodes.iter().find(|n| n.name == key),
+            prefer_ours,
+            summary,
+        )?;
+        merged.map(|v| result.nodes.push(v));
+    }
+    result.nodes.sort_by(|a, b| a.name().cmp(&b.name()));
+    let Some(tree_id) = save_trees(repo, vec![result], summary)?.pop() else {
+        return Err(RusticError::new(
+            ErrorKind::Internal,
+            "save_trees didn't return the saved tree id",
+        ));
+    };
+    Ok(tree_id)
+}
+
+fn three_way_merge_node<S: IndexedTree>(
+    repo: &Repository<S>,
+    name: &OsStr,
+    ours: Option<&Node>,
+    theirs: Option<&Node>,
+    base: Option<&Node>,
+    prefer_ours: bool,
+    summary: &mut SnapshotSummary,
+) -> RusticResult<Option<Node>> {
+    let result = match (ours, theirs, base) {
+        (Some(our), Some(their), Some(base)) => {
+            if our.is_dir() && their.is_dir() && base.is_dir() {
+                if our.subtree == their.subtree {
+                    return Ok(Some(if prefer_ours {
+                        our.clone()
+                    } else {
+                        their.clone()
+                    }));
+                }
+                let tree_id = three_way_merge_trees(
+                    repo,
+                    &our.subtree.unwrap(),
+                    &their.subtree.unwrap(),
+                    &base.subtree.unwrap(),
+                    prefer_ours,
+                    summary,
+                )?;
+                let mut new_tree_node = Node::new_node(name, NodeType::Dir, Metadata::default());
+                new_tree_node.subtree = Some(tree_id);
+                Some(new_tree_node)
+            } else {
+                if nodes_equal(our, their) {
+                    Some(our.clone())
+                } else if nodes_equal(our, base) {
+                    Some(their.clone())
+                } else if nodes_equal(their, base) {
+                    Some(our.clone())
+                } else if prefer_ours {
+                    Some(our.clone())
+                } else {
+                    Some(their.clone())
+                }
+            }
+        }
+        (Some(our), Some(their), None) => {
+            let merged =
+                two_way_merge_node(repo, name, Some(our), Some(their), prefer_ours, summary)?;
+            Some(merged)
+        }
+        (Some(_), None, Some(_)) => {
+            // removed in theirs
+            None
+        }
+        (None, Some(_), Some(_)) => {
+            // removed in ours
+            None
+        }
+        (Some(our), None, None) => {
+            // added in our's
+            Some(our.clone())
+        }
+        (None, Some(their), None) => {
+            // Added in their's
+            Some(their.clone())
+        }
+        (None, None, Some(_)) => {
+            // nothing to do
+            None
+        }
+        (None, None, None) => {
+            // should not happen
+            None
+        }
+    };
+    Ok(result)
+}
+
+fn two_way_merge_trees<S: IndexedTree>(
+    repo: &Repository<S>,
+    ours: &TreeId,
+    theirs: &TreeId,
+    prefer_ours: bool,
+    summary: &mut SnapshotSummary,
+) -> RusticResult<TreeId> {
+    let ours_tree = repo.get_tree(ours)?;
+    let theirs_tree = repo.get_tree(theirs)?;
+
+    let all_keys: Vec<String> = ours_tree
+        .nodes
+        .iter()
+        .map(|node| node.name.clone())
+        .chain(theirs_tree.nodes.iter().map(|node| node.name.clone()))
+        .fold(HashSet::<String>::new(), |mut set, value| {
+            set.insert(value);
+            set
+        })
+        .into_iter()
+        .collect();
+    let mut result = Tree { nodes: vec![] };
+    for key in all_keys {
+        let merged = two_way_merge_node(
+            repo,
+            &OsStr::new(&key),
+            ours_tree.nodes.iter().find(|n| n.name == key),
+            theirs_tree.nodes.iter().find(|n| n.name == key),
+            prefer_ours,
+            summary,
+        )?;
+        result.nodes.push(merged);
+    }
+
+    result.nodes.sort_by(|a, b| a.name().cmp(&b.name()));
+    let Some(tree_id) = save_trees(repo, vec![result], summary)?.pop() else {
+        return Err(RusticError::new(
+            ErrorKind::Internal,
+            "save_trees didn't return the saved tree id",
+        ));
+    };
+    Ok(tree_id)
+}
+
+fn two_way_merge_node<S: IndexedTree>(
+    repo: &Repository<S>,
+    name: &OsStr,
+    ours: Option<&Node>,
+    theirs: Option<&Node>,
+    prefer_ours: bool,
+    summary: &mut SnapshotSummary,
+) -> RusticResult<Node> {
+    match (ours, theirs) {
+        (Some(our), Some(their)) => {
+            if our.is_dir() && their.is_dir() {
+                if our.subtree == their.subtree {
+                    return Ok(if prefer_ours {
+                        our.clone()
+                    } else {
+                        their.clone()
+                    });
+                }
+                let tree_id = two_way_merge_trees(
+                    repo,
+                    &our.subtree.unwrap(),
+                    &their.subtree.unwrap(),
+                    prefer_ours,
+                    summary,
+                )?;
+                let mut new_tree_node = Node::new_node(name, NodeType::Dir, Metadata::default());
+                new_tree_node.subtree = Some(tree_id);
+                Ok(new_tree_node)
+            } else if prefer_ours {
+                Ok(our.clone())
+            } else {
+                Ok(their.clone())
+            }
+        }
+
+        (Some(our), None) => Ok(our.clone()),
+        (None, Some(their)) => Ok(their.clone()),
+        (None, None) => unreachable!("Ours and theirs shouldn't be both None"),
+    }
 }
 
 fn result_snapshot(ours: &SnapshotFile, theirs: &SnapshotFile) -> RusticResult<SnapshotFile> {
@@ -109,51 +292,17 @@ fn result_snapshot(ours: &SnapshotFile, theirs: &SnapshotFile) -> RusticResult<S
     Ok(result)
 }
 
-fn flatten<S: IndexedTree>(
-    repo: &Repository<S>,
-    snapshot: &SnapshotFile,
-) -> RusticResult<BTreeMap<PathBuf, Node>> {
-    let root = repo.node_from_snapshot_and_path(snapshot, "")?;
-    let mut nodes = BTreeMap::new();
-    for entry in repo.ls(&root, &LsOptions::default())? {
-        let (path, node) = entry?;
-        // Snapshots may contain different absolute backup roots. Compare the
-        // paths below their respective roots instead of those root names.
-        let relative = snapshot
-            .paths
-            .iter()
-            .filter_map(|root| {
-                path.strip_prefix(root)
-                    .or_else(|_| path.strip_prefix(root.trim_start_matches('/')))
-                    .ok()
-            })
-            .min_by_key(|path| path.components().count())
-            .unwrap_or(&path)
-            .to_path_buf();
-        if !relative.as_os_str().is_empty() {
-            nodes.insert(relative, node);
-        }
-    }
-    Ok(nodes)
-}
-
 /// Compares merge-relevant node state. ctime, atime, and inode are deliberately
 /// ignored: copying a snapshot back to disk changes them without changing the
 /// file's contents or meaning.
-pub(crate) fn nodes_equal(left: Option<&Node>, right: Option<&Node>) -> bool {
-    match (left, right) {
-        (None, None) => true,
-        (Some(left), Some(right)) => {
-            left.name == right.name
-                && left.node_type == right.node_type
-                && left.content == right.content
-                && left.subtree == right.subtree
-                && left.meta.size == right.meta.size
-                && left.meta.mtime == right.meta.mtime
-                && left.meta.mode == right.meta.mode
-                && left.meta.uid == right.meta.uid
-                && left.meta.gid == right.meta.gid
-        }
-        _ => false,
-    }
+pub(crate) fn nodes_equal(left: &Node, right: &Node) -> bool {
+    left.name == right.name
+        && left.node_type == right.node_type
+        && left.content == right.content
+        && left.subtree == right.subtree
+        && left.meta.size == right.meta.size
+        && left.meta.mtime == right.meta.mtime
+        && left.meta.mode == right.meta.mode
+        && left.meta.uid == right.meta.uid
+        && left.meta.gid == right.meta.gid
 }
