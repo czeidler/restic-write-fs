@@ -1,4 +1,8 @@
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    str::FromStr,
+};
 
 use restic_shared_fs::SparseStage;
 use rustic_backend::BackendOptions;
@@ -59,7 +63,8 @@ impl TestRepo {
         let snapshot = SnapshotOptions::default().to_snapshot()?;
         let snapshot = self.repo.backup(
             &BackupOptions::default()
-                .parent_opts(rustic_core::ParentOptions::default().force(true)),
+                .parent_opts(rustic_core::ParentOptions::default().force(true))
+                .as_path(PathBuf::from_str("/").unwrap()),
             &PathList::from_string(self.source.path().to_str().unwrap())?,
             snapshot,
         )?;
@@ -75,6 +80,7 @@ impl TestRepo {
 
     fn node(&self, snapshot: &SnapshotFile, path: &str) -> Option<rustic_core::repofile::Node> {
         let root = self.repo.node_from_snapshot_and_path(snapshot, "").unwrap();
+
         self.repo
             .ls(&root, &LsOptions::default())
             .unwrap()
@@ -114,6 +120,7 @@ fn commit_adds_modifies_and_deletes_files() -> RusticResult<()> {
 
     stage.remove("delete.txt")?;
     stage.remove("dir")?;
+    stage.add_directory("dir2/subdir")?;
 
     // Staged contents are readable before committing.
     assert_eq!(stage.read(&test.repo, "added.txt")?, b"added contents");
@@ -129,6 +136,7 @@ fn commit_adds_modifies_and_deletes_files() -> RusticResult<()> {
     assert!(test.node(&committed, "delete.txt").is_none());
     assert!(test.node(&committed, "dir").is_none());
     assert!(test.node(&committed, "dir/nested.txt").is_none());
+    assert!(test.node(&committed, "dir2/subdir").unwrap().is_dir());
 
     // The base snapshot is untouched.
     assert_eq!(test.contents(&base, "modify.txt")?, "before");
@@ -178,5 +186,52 @@ fn rejects_absolute_and_parent_paths() -> RusticResult<()> {
     assert!(stage.add("/absolute.txt", &source).is_err());
     assert!(stage.add("../escape.txt", &source).is_err());
     assert!(stage.remove("a/../../escape.txt").is_err());
+    Ok(())
+}
+
+#[test]
+fn commit_adds_empty_directories() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("keep.txt", "keep");
+    let base = test.snapshot()?;
+
+    let staging = tempfile::tempdir().unwrap();
+    let stage = SparseStage::new(staging.path(), base.clone())?;
+
+    stage.add_directory("emptyDir")?;
+    stage.add_directory("dir/emptyDir")?;
+
+    let committed = stage.commit(&test.repo)?;
+    test.refresh()?;
+
+    let root = test
+        .repo
+        .node_from_snapshot_and_path(&committed, "")
+        .unwrap();
+    let tree = test.repo.get_tree(&root.subtree.unwrap()).unwrap();
+    for n in &tree.nodes {
+        eprintln!(
+            "RAW {:?} dir={} subtree={:?}",
+            n.name,
+            n.is_dir(),
+            n.subtree
+        );
+    }
+    let empty = test.node(&committed, "emptyDir").expect("emptyDir missing");
+    assert!(empty.is_dir());
+    let nested = test
+        .node(&committed, "dir/emptyDir")
+        .expect("dir/emptyDir missing");
+    assert!(nested.is_dir());
+    let parent = test.node(&committed, "dir").expect("dir missing");
+    assert!(parent.is_dir());
+    assert_eq!(test.contents(&committed, "keep.txt")?, "keep");
+
+    // The base snapshot is untouched.
+    assert!(test.node(&base, "emptyDir").is_none());
+    assert!(test.node(&base, "dir").is_none());
+
+    test.repo
+        .check_with_trees(rustic_core::CheckOptions::default(), vec![committed.tree])?;
     Ok(())
 }

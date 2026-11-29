@@ -12,7 +12,7 @@ use rustic_core::{
     RusticResult,
 };
 
-use crate::virtual_tree::VirtualTree;
+use crate::tree_editor::TreeEditor;
 
 /// Allows to edit a snapshot without checking out the whole root tree.
 ///
@@ -140,6 +140,35 @@ impl SparseStage {
             )
             .attach_context("source", source.as_ref().display().to_string())
             .attach_context("destination", destination.display().to_string())
+        })?;
+        self.unmark_deleted(&path)
+    }
+
+    /// Stages an empty directory as `path` in the snapshot.
+    ///
+    /// Missing parent directories are created as well, so
+    /// `add_directory("dir/emptyDir")` adds both `dir` and `dir/emptyDir`.
+    /// Staging a path that was previously marked as deleted removes the
+    /// deletion marker.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The path of the directory within the snapshot
+    ///
+    /// # Errors
+    ///
+    /// * If `path` is not a valid relative snapshot path.
+    /// * If the directory could not be created in the staging directory.
+    pub fn add_directory(&self, path: impl AsRef<Path>) -> RusticResult<()> {
+        let path = relative_path(path.as_ref())?;
+        let destination = self.files_directory().join(&path);
+        fs::create_dir_all(&destination).map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to create staged directory `{destination}`.",
+                err,
+            )
+            .attach_context("path", destination.display().to_string())
         })?;
         self.unmark_deleted(&path)
     }
@@ -272,26 +301,36 @@ impl SparseStage {
         repo: &Repository<S>,
     ) -> RusticResult<SnapshotFile> {
         let mut summary = SnapshotSummary::default();
-        let mut nodes = self.base_nodes(repo)?;
+        let mut editor = TreeEditor::new(repo, self.snapshot.tree)?;
 
         for path in self.deleted_paths()? {
-            remove_path(&mut nodes, &path);
+            editor.delete(path)?;
         }
 
         for path in self.staged_paths()? {
             let local = self.files_directory().join(&path);
-            let node = self.file_node(repo, &local, &path, &mut summary)?;
-            remove_path(&mut nodes, &path);
-            nodes.insert(path, node);
+            if local.is_dir() {
+                let Some(file_name) = path.file_name() else {
+                    return Err(RusticError::new(
+                        ErrorKind::Internal,
+                        "Unexpected missing file name",
+                    ));
+                };
+                let node = Node::new_node(file_name, NodeType::Dir, Metadata::default());
+                editor.insert(path, node)?;
+            } else {
+                let node = self.file_node(repo, &local, &path, &mut summary)?;
+                editor.insert(path, node)?;
+            }
         }
 
-        let tree = VirtualTree::new(nodes)?.build(repo, &mut summary)?;
+        let (_, _tree_id) = editor.build(&mut summary)?;
 
         let mut snapshot = self.snapshot.clone();
         snapshot.id = Default::default();
         snapshot.original = Some(self.snapshot.id);
         snapshot.parent = Some(self.snapshot.id);
-        snapshot.tree = tree;
+        snapshot.tree = _tree_id;
         snapshot.time = Zoned::now();
         summary.backup_end = Zoned::now();
         summary.backup_duration = summary
@@ -316,23 +355,6 @@ impl SparseStage {
             ))?
             .clone();
         Ok(insert_snapshot)
-    }
-
-    /// Returns all nodes of the base snapshot keyed by their relative path.
-    fn base_nodes<S: IndexedTree>(
-        &self,
-        repo: &Repository<S>,
-    ) -> RusticResult<BTreeMap<PathBuf, Node>> {
-        let root = repo.node_from_snapshot_and_path(&self.snapshot, "")?;
-        let mut nodes = BTreeMap::new();
-        for entry in repo.ls(&root, &LsOptions::default())? {
-            let (path, node) = entry?;
-            let relative = self.relative_to_root(&path);
-            if !relative.as_os_str().is_empty() {
-                nodes.insert(relative, node);
-            }
-        }
-        Ok(nodes)
     }
 
     /// Strips the snapshot's backup root from an absolute path.
@@ -465,12 +487,6 @@ fn relative_path(path: &Path) -> RusticResult<PathBuf> {
     Ok(path.to_path_buf())
 }
 
-/// Removes `path` and everything below it from `nodes`.
-fn remove_path(nodes: &mut BTreeMap<PathBuf, Node>, path: &Path) {
-    nodes.remove(path);
-    nodes.retain(|candidate, _| !candidate.starts_with(path));
-}
-
 /// Collects all files below `directory` as paths relative to it.
 fn collect_paths(directory: &Path) -> RusticResult<BTreeSet<PathBuf>> {
     let mut paths = BTreeSet::new();
@@ -479,7 +495,7 @@ fn collect_paths(directory: &Path) -> RusticResult<BTreeSet<PathBuf>> {
     }
     let mut stack = vec![directory.to_path_buf()];
     while let Some(current) = stack.pop() {
-        let entries = fs::read_dir(&current).map_err(|err| {
+        let entries: fs::ReadDir = fs::read_dir(&current).map_err(|err| {
             RusticError::with_source(
                 ErrorKind::InputOutput,
                 "Failed to read staging directory `{current}`.",
@@ -487,7 +503,9 @@ fn collect_paths(directory: &Path) -> RusticResult<BTreeSet<PathBuf>> {
             )
             .attach_context("path", current.display().to_string())
         })?;
+        let mut entry_count = 0;
         for entry in entries {
+            entry_count = entry_count + 1;
             let entry = entry.map_err(|err| {
                 RusticError::with_source(
                     ErrorKind::InputOutput,
@@ -502,6 +520,11 @@ fn collect_paths(directory: &Path) -> RusticResult<BTreeSet<PathBuf>> {
             } else if let Ok(relative) = path.strip_prefix(directory) {
                 paths.insert(relative.to_path_buf());
             }
+        }
+        let relative = current.strip_prefix(directory).unwrap().to_path_buf();
+        // Add empty directory
+        if entry_count == 0 && !relative.is_empty() {
+            paths.insert(relative);
         }
     }
     Ok(paths)
