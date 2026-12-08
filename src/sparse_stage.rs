@@ -396,6 +396,10 @@ impl SparseStage {
         snapshot.original = Some(self.snapshot.id);
         snapshot.parent = Some(self.snapshot.id);
         snapshot.tree = _tree_id;
+        snapshot.tags.add(format!("device:{}", self.id));
+        snapshot
+            .tags
+            .add(format!("parents:{}", self.snapshot.id));
         snapshot.time = Zoned::now();
         summary.backup_end = Zoned::now();
         summary.backup_duration = summary

@@ -262,3 +262,28 @@ fn staging_id_is_persisted_in_manifest() -> RusticResult<()> {
     assert_ne!(other_stage.id(), id);
     Ok(())
 }
+
+#[test]
+fn commit_tags_snapshot_with_device_and_parents() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    let base = test.snapshot()?;
+
+    let staging = tempfile::tempdir().unwrap();
+    let stage = SparseStage::new(staging.path(), base.clone())?;
+    let id = stage.id().to_string();
+
+    let added = staging.path().join("added.txt");
+    fs::write(&added, "added").unwrap();
+    stage.add("added.txt", &added)?;
+
+    let committed = stage.commit(&test.repo)?;
+    test.refresh()?;
+
+    let stored = test
+        .repo
+        .get_snapshot_from_str(&committed.id.to_string(), |_| true)?;
+    assert!(stored.tags.contains(&format!("device:{id}")));
+    assert!(stored.tags.contains(&format!("parents:{}", base.id)));
+    Ok(())
+}
