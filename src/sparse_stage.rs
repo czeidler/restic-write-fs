@@ -4,6 +4,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+use serde::{Deserialize, Serialize};
 use rustic_core::{
     jiff::{Timestamp, Unit, Zoned},
     repofile::{Metadata, Node, NodeType, SnapshotFile, SnapshotSummary},
@@ -20,6 +21,12 @@ use crate::tree_editor::TreeEditor;
 /// tracked. The snapshot itself is never modified; [`SparseStage::commit`]
 /// writes the changes into the repository and stores a new snapshot.
 pub struct SparseStage {
+    /// Human readable identifier of this staging area.
+    ///
+    /// It is persisted in `{staging_directory}/manifest.json` and reused when
+    /// the staging directory is opened again.
+    id: String,
+
     /// Base directory where files are stored.
     ///
     /// `{staging_directory}/files` contains the added or updated files, their
@@ -41,9 +48,14 @@ impl SparseStage {
     /// The subdirectory holding deleted files and directories.
     const DELETED: &'static str = "deleted";
 
+    /// The manifest file holding the staging area's metadata.
+    const MANIFEST: &'static str = "manifest.json";
+
     /// Creates a new staging area based on `snapshot`.
     ///
-    /// The staging directory is created if it does not exist yet.
+    /// The staging directory is created if it does not exist yet. The staging
+    /// area's id is read from `{staging_directory}/manifest.json`; if the
+    /// manifest does not exist yet, a new id is generated and stored.
     ///
     /// # Arguments
     ///
@@ -53,6 +65,7 @@ impl SparseStage {
     /// # Errors
     ///
     /// * If the staging directory could not be created.
+    /// * If the manifest could not be read or written.
     pub fn new(
         staging_directory: impl Into<PathBuf>,
         snapshot: SnapshotFile,
@@ -69,10 +82,62 @@ impl SparseStage {
                 .attach_context("path", path.display().to_string())
             })?;
         }
+        let id = Self::load_or_create_id(&staging_directory)?;
         Ok(Self {
+            id,
             staging_directory,
             snapshot,
         })
+    }
+
+    /// Reads the staging area's id from the manifest, creating it if needed.
+    fn load_or_create_id(staging_directory: &Path) -> RusticResult<String> {
+        let manifest_path = staging_directory.join(Self::MANIFEST);
+        if manifest_path.exists() {
+            let contents = fs::read_to_string(&manifest_path).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to read staging manifest `{manifest_path}`.",
+                    err,
+                )
+                .attach_context("path", manifest_path.display().to_string())
+            })?;
+            let manifest: Manifest = serde_json::from_str(&contents).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InvalidInput,
+                    "Failed to parse staging manifest `{manifest_path}`.",
+                    err,
+                )
+                .attach_context("path", manifest_path.display().to_string())
+            })?;
+            return Ok(manifest.id);
+        }
+
+        let manifest = Manifest {
+            id: human_ids::generate(None),
+        };
+        let contents = serde_json::to_string_pretty(&manifest).map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::Internal,
+                "Failed to serialize staging manifest.",
+                err,
+            )
+        })?;
+        fs::write(&manifest_path, contents).map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to write staging manifest `{manifest_path}`.",
+                err,
+            )
+            .attach_context("path", manifest_path.display().to_string())
+        })?;
+        Ok(manifest.id)
+    }
+
+    /// The human readable identifier of this staging area.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
     }
 
     /// The snapshot this staging area is based on.
@@ -528,4 +593,11 @@ fn collect_paths(directory: &Path) -> RusticResult<BTreeSet<PathBuf>> {
         }
     }
     Ok(paths)
+}
+
+/// Metadata persisted in `{staging_directory}/manifest.json`.
+#[derive(Debug, Serialize, Deserialize)]
+struct Manifest {
+    /// Human readable identifier of the staging area.
+    id: String,
 }

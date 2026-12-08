@@ -235,3 +235,30 @@ fn commit_adds_empty_directories() -> RusticResult<()> {
         .check_with_trees(rustic_core::CheckOptions::default(), vec![committed.tree])?;
     Ok(())
 }
+
+#[test]
+fn staging_id_is_persisted_in_manifest() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    let base = test.snapshot()?;
+
+    let staging = tempfile::tempdir().unwrap();
+    let stage = SparseStage::new(staging.path(), base.clone())?;
+    let id = stage.id().to_string();
+    assert!(!id.is_empty());
+
+    let manifest = staging.path().join("manifest.json");
+    assert!(manifest.is_file());
+    let contents = fs::read_to_string(&manifest).unwrap();
+    assert!(contents.contains(&id));
+
+    // Reopening the staging directory reuses the stored id.
+    let reopened = SparseStage::new(staging.path(), base)?;
+    assert_eq!(reopened.id(), id);
+
+    // A different staging directory gets a different id.
+    let other = tempfile::tempdir().unwrap();
+    let other_stage = SparseStage::new(other.path(), reopened.snapshot().clone())?;
+    assert_ne!(other_stage.id(), id);
+    Ok(())
+}
