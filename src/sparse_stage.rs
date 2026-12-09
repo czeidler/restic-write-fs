@@ -433,7 +433,15 @@ impl SparseStage {
         snapshot
             .tags
             .add(format!("parents:{}", self.snapshot.id));
-        snapshot.time = Zoned::now();
+        // Ensure the new snapshot sorts strictly after the base snapshot, so it
+        // is always newer than the snapshot it was derived from.
+        let now = Zoned::now();
+        let after_base = self
+            .snapshot
+            .time
+            .checked_add(rustic_core::jiff::Span::new().milliseconds(1))
+            .unwrap_or_else(|_| self.snapshot.time.clone());
+        snapshot.time = now.max(after_base);
         summary.backup_end = Zoned::now();
         summary.backup_duration = summary
             .backup_end
