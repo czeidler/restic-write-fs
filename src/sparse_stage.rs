@@ -51,24 +51,30 @@ impl SparseStage {
     /// The manifest file holding the staging area's metadata.
     const MANIFEST: &'static str = "manifest.json";
 
-    /// Creates a new staging area based on `snapshot`.
+    /// Creates a new staging area based on the latest snapshot in `repo`.
     ///
     /// The staging directory is created if it does not exist yet. The staging
     /// area's id is read from `{staging_directory}/manifest.json`; if the
     /// manifest does not exist yet, a new id is generated and stored.
     ///
+    /// The base snapshot is the latest snapshot tagged with `device:{id}`.
+    /// If no such snapshot exists, the latest snapshot in the repository is
+    /// used instead.
+    ///
     /// # Arguments
     ///
     /// * `staging_directory` - The directory used to store staged changes
-    /// * `snapshot` - The snapshot the changes are based on
+    /// * `repo` - The repository containing the snapshots
     ///
     /// # Errors
     ///
     /// * If the staging directory could not be created.
     /// * If the manifest could not be read or written.
-    pub fn new(
+    /// * If the snapshots could not be read from the repository.
+    /// * If the repository contains no snapshot.
+    pub fn new<S: Open>(
         staging_directory: impl Into<PathBuf>,
-        snapshot: SnapshotFile,
+        repo: &Repository<S>,
     ) -> RusticResult<Self> {
         let staging_directory = staging_directory.into();
         for subdirectory in [Self::FILES, Self::DELETED] {
@@ -83,10 +89,37 @@ impl SparseStage {
             })?;
         }
         let id = Self::load_or_create_id(&staging_directory)?;
+        let snapshot = Self::base_snapshot(repo, &id)?;
         Ok(Self {
             id,
             staging_directory,
             snapshot,
+        })
+    }
+
+    /// Selects the base snapshot for the staging area with the given id.
+    ///
+    /// The latest snapshot tagged with `device:{id}` is preferred. If there is
+    /// none, the latest snapshot in the repository is used.
+    fn base_snapshot<S: Open>(repo: &Repository<S>, id: &str) -> RusticResult<SnapshotFile> {
+        let tag = format!("device:{id}");
+        let tagged = repo.get_matching_snapshots(|snapshot| snapshot.tags.contains(&tag))?;
+        let latest = tagged
+            .into_iter()
+            .max_by_key(|snapshot| snapshot.time.clone());
+        let latest = match latest {
+            Some(snapshot) => Some(snapshot),
+            None => repo
+                .get_all_snapshots()?
+                .into_iter()
+                .max_by_key(|snapshot| snapshot.time.clone()),
+        };
+        latest.ok_or_else(|| {
+            RusticError::new(
+                ErrorKind::InvalidInput,
+                "Repository contains no snapshot to base the staging area on.",
+            )
+            .attach_context("staging_id", id.to_string())
         })
     }
 

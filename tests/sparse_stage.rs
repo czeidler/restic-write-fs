@@ -108,7 +108,7 @@ fn commit_adds_modifies_and_deletes_files() -> RusticResult<()> {
     let base = test.snapshot()?;
 
     let staging = tempfile::tempdir().unwrap();
-    let stage = SparseStage::new(staging.path(), base.clone())?;
+    let stage = SparseStage::new(staging.path(), &test.repo)?;
 
     let added = staging.path().join("added.txt");
     fs::write(&added, "added contents").unwrap();
@@ -156,10 +156,10 @@ fn commit_adds_modifies_and_deletes_files() -> RusticResult<()> {
 fn add_after_remove_restores_the_file() -> RusticResult<()> {
     let mut test = TestRepo::new()?;
     test.write("file.txt", "original");
-    let base = test.snapshot()?;
+    test.snapshot()?;
 
     let staging = tempfile::tempdir().unwrap();
-    let stage = SparseStage::new(staging.path(), base)?;
+    let stage = SparseStage::new(staging.path(), &test.repo)?;
 
     stage.remove("file.txt")?;
     let replacement = staging.path().join("replacement.txt");
@@ -176,10 +176,10 @@ fn add_after_remove_restores_the_file() -> RusticResult<()> {
 fn rejects_absolute_and_parent_paths() -> RusticResult<()> {
     let mut test = TestRepo::new()?;
     test.write("file.txt", "original");
-    let base = test.snapshot()?;
+    test.snapshot()?;
 
     let staging = tempfile::tempdir().unwrap();
-    let stage = SparseStage::new(staging.path(), base)?;
+    let stage = SparseStage::new(staging.path(), &test.repo)?;
     let source = staging.path().join("source.txt");
     fs::write(&source, "x").unwrap();
 
@@ -196,7 +196,7 @@ fn commit_adds_empty_directories() -> RusticResult<()> {
     let base = test.snapshot()?;
 
     let staging = tempfile::tempdir().unwrap();
-    let stage = SparseStage::new(staging.path(), base.clone())?;
+    let stage = SparseStage::new(staging.path(), &test.repo)?;
 
     stage.add_directory("emptyDir")?;
     stage.add_directory("dir/emptyDir")?;
@@ -240,10 +240,10 @@ fn commit_adds_empty_directories() -> RusticResult<()> {
 fn staging_id_is_persisted_in_manifest() -> RusticResult<()> {
     let mut test = TestRepo::new()?;
     test.write("file.txt", "original");
-    let base = test.snapshot()?;
+    test.snapshot()?;
 
     let staging = tempfile::tempdir().unwrap();
-    let stage = SparseStage::new(staging.path(), base.clone())?;
+    let stage = SparseStage::new(staging.path(), &test.repo)?;
     let id = stage.id().to_string();
     assert!(!id.is_empty());
 
@@ -253,12 +253,12 @@ fn staging_id_is_persisted_in_manifest() -> RusticResult<()> {
     assert!(contents.contains(&id));
 
     // Reopening the staging directory reuses the stored id.
-    let reopened = SparseStage::new(staging.path(), base)?;
+    let reopened = SparseStage::new(staging.path(), &test.repo)?;
     assert_eq!(reopened.id(), id);
 
     // A different staging directory gets a different id.
     let other = tempfile::tempdir().unwrap();
-    let other_stage = SparseStage::new(other.path(), reopened.snapshot().clone())?;
+    let other_stage = SparseStage::new(other.path(), &test.repo)?;
     assert_ne!(other_stage.id(), id);
     Ok(())
 }
@@ -270,7 +270,7 @@ fn commit_tags_snapshot_with_device_and_parents() -> RusticResult<()> {
     let base = test.snapshot()?;
 
     let staging = tempfile::tempdir().unwrap();
-    let stage = SparseStage::new(staging.path(), base.clone())?;
+    let stage = SparseStage::new(staging.path(), &test.repo)?;
     let id = stage.id().to_string();
 
     let added = staging.path().join("added.txt");
@@ -285,5 +285,47 @@ fn commit_tags_snapshot_with_device_and_parents() -> RusticResult<()> {
         .get_snapshot_from_str(&committed.id.to_string(), |_| true)?;
     assert!(stored.tags.contains(&format!("device:{id}")));
     assert!(stored.tags.contains(&format!("parents:{}", base.id)));
+    Ok(())
+}
+
+#[test]
+fn new_selects_latest_snapshot_tagged_with_staging_id() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let staging = tempfile::tempdir().unwrap();
+    let stage = SparseStage::new(staging.path(), &test.repo)?;
+    let id = stage.id().to_string();
+
+    let added = staging.path().join("added.txt");
+    fs::write(&added, "added").unwrap();
+    stage.add("added.txt", &added)?;
+    let committed = stage.commit(&test.repo)?;
+    test.refresh()?;
+
+    // A newer, untagged snapshot must not be picked over the tagged one.
+    test.write("file.txt", "newer");
+    let newer = test.snapshot()?;
+    assert!(newer.time >= committed.time);
+
+    let reopened = SparseStage::new(staging.path(), &test.repo)?;
+    assert_eq!(reopened.id(), id);
+    assert_eq!(reopened.snapshot().id, committed.id);
+    Ok(())
+}
+
+#[test]
+fn new_falls_back_to_latest_snapshot_without_matching_tag() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "first");
+    let first = test.snapshot()?;
+    test.write("file.txt", "second");
+    let second = test.snapshot()?;
+    assert!(second.time >= first.time);
+
+    let staging = tempfile::tempdir().unwrap();
+    let stage = SparseStage::new(staging.path(), &test.repo)?;
+    assert_eq!(stage.snapshot().id, second.id);
     Ok(())
 }
