@@ -40,6 +40,175 @@ pub fn merge<S: IndexedTree>(
     }
 }
 
+/// Merges all branches into the branch of the main device.
+///
+/// Snapshots are grouped into branches by their `device:{id}` tag; snapshots
+/// without such a tag form one virtual branch. The head of a branch is its
+/// newest snapshot.
+///
+/// Every other branch is merged into the main branch in turn, updating the
+/// main branch's head:
+///
+/// * If the common ancestor is the head of the other branch, the main branch
+///   already contains all of its changes and nothing is merged.
+/// * If the common ancestor is the head of the main branch, the merge is a
+///   fast forward and the other branch's head becomes the new head.
+/// * Otherwise a three-way merge is performed. Without a common ancestor a
+///   two-way merge is used.
+///
+/// The merged snapshots are saved to `repo` and tagged with the main device.
+///
+/// # Arguments
+///
+/// * `repo` - The repository containing the snapshots
+/// * `main_device` - The id of the device whose branch receives the merges
+///
+/// # Errors
+///
+/// * If no snapshot is tagged with `device:{main_device}`.
+/// * If the snapshots could not be read or the merged snapshots could not be
+///   saved.
+///
+/// # Returns
+///
+/// The tree id of the merged main branch.
+pub fn merge_branches<S: Open + IndexedTree>(
+    repo: &Repository<S>,
+    main_device: &str,
+) -> RusticResult<TreeId> {
+    let snapshots = repo.get_all_snapshots()?;
+    let mut branches = branches(&snapshots);
+
+    let main = branches
+        .remove(main_device)
+        .ok_or_else(|| {
+            RusticError::new(
+                ErrorKind::InvalidInput,
+                "No snapshot found for the main device `{main_device}`.",
+            )
+            .attach_context("device", main_device.to_string())
+        })?
+        .head()
+        .clone();
+
+    let mut head = main;
+    for branch in branches.values() {
+        head = merge_branch(repo, head, branch.head(), main_device)?;
+    }
+    Ok(head.tree)
+}
+
+/// A branch of snapshots, ordered by time.
+struct Branch<'a> {
+    snapshots: Vec<&'a SnapshotFile>,
+}
+
+impl<'a> Branch<'a> {
+    /// The newest snapshot of the branch.
+    fn head(&self) -> &'a SnapshotFile {
+        self.snapshots
+            .last()
+            .expect("branches are never empty")
+    }
+}
+
+/// Groups snapshots into branches by device, ordered by time.
+///
+/// Snapshots without a `device:` tag are collected in the virtual branch
+/// [`VIRTUAL_DEVICE`].
+fn branches(snapshots: &[SnapshotFile]) -> BTreeMap<String, Branch<'_>> {
+    let mut branches: BTreeMap<String, Branch<'_>> = BTreeMap::new();
+    for snapshot in snapshots {
+        let device = device_id(snapshot).unwrap_or(VIRTUAL_DEVICE);
+        branches
+            .entry(device.to_string())
+            .or_insert_with(|| Branch {
+                snapshots: Vec::new(),
+            })
+            .snapshots
+            .push(snapshot);
+    }
+    for branch in branches.values_mut() {
+        branch.snapshots.sort_by(|a, b| a.time.cmp(&b.time));
+    }
+    branches
+}
+
+/// The branch key of snapshots without a `device:` tag.
+const VIRTUAL_DEVICE: &str = "";
+
+/// Merges `theirs` into `ours`, returning the new head of the main branch.
+fn merge_branch<S: Open + IndexedTree>(
+    repo: &Repository<S>,
+    ours: SnapshotFile,
+    theirs: &SnapshotFile,
+    main_device: &str,
+) -> RusticResult<SnapshotFile> {
+    let base = find_common_ancestor(repo, &ours, theirs)?;
+
+    if let Some(base) = &base {
+        if base.id == theirs.id {
+            // The main branch already contains all changes of `theirs`.
+            return Ok(ours);
+        }
+        if base.id == ours.id {
+            // Fast forward: `theirs` is a descendant of the main branch.
+            return save_merged(repo, theirs.clone(), main_device);
+        }
+    }
+
+    let merged = match base {
+        Some(base) => three_way_merge(repo, ours, theirs.clone(), base)?,
+        None => two_way_merge(repo, ours, theirs.clone())?,
+    };
+    save_merged(repo, merged, main_device)
+}
+
+/// Performs a two-way merge of two snapshots and saves the result.
+fn two_way_merge<S: IndexedTree>(
+    repo: &Repository<S>,
+    ours: SnapshotFile,
+    theirs: SnapshotFile,
+) -> RusticResult<SnapshotFile> {
+    let mut summary = SnapshotSummary::default();
+    let prefer_ours = ours.time >= theirs.time;
+    let tree_id = two_way_merge_trees(repo, &ours.tree, &theirs.tree, prefer_ours, &mut summary)?;
+
+    let mut result = result_snapshot(&ours, &theirs)?;
+    result.tree = tree_id;
+    result.parents = vec![ours.id, theirs.id];
+    summary.backup_end = Zoned::now();
+    summary.backup_duration = summary
+        .backup_end
+        .since(&summary.backup_start)
+        .and_then(|span| span.total(Unit::Second))
+        .unwrap_or_default();
+    summary.total_duration = (summary.backup_end.since(&result.time))
+        .and_then(|span| span.total(Unit::Second))
+        .unwrap_or_default();
+    result.summary = Some(summary);
+    Ok(result)
+}
+
+/// Tags a merged snapshot with the main device and saves it.
+fn save_merged<S: Open>(
+    repo: &Repository<S>,
+    mut snapshot: SnapshotFile,
+    main_device: &str,
+) -> RusticResult<SnapshotFile> {
+    snapshot.id = Default::default();
+    snapshot.tags.add(format!("{DEVICE_TAG_PREFIX}{main_device}"));
+    repo.save_snapshots(vec![snapshot.clone()])?;
+    let saved = repo
+        .get_matching_snapshots(|candidate| candidate.time == snapshot.time)?
+        .into_iter()
+        .find(|candidate| candidate.tree == snapshot.tree)
+        .ok_or_else(|| {
+            RusticError::new(ErrorKind::Internal, "Inserted snapshot not found.")
+        })?;
+    Ok(saved)
+}
+
 /// Tag prefix identifying the device (staging area) a snapshot belongs to.
 const DEVICE_TAG_PREFIX: &str = "device:";
 
