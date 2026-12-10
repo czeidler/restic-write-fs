@@ -1,10 +1,13 @@
-use std::{collections::HashSet, ffi::OsStr};
+use std::{
+    collections::{BTreeMap, HashSet},
+    ffi::OsStr,
+};
 
 use rustic_core::{
     jiff::{Unit, Zoned},
     repofile::{Metadata, Node, NodeType, SnapshotFile, SnapshotSummary, Tree},
     shared_fs::save_trees,
-    ErrorKind, IndexedTree, Repository, RusticError, RusticResult, SnapshotOptions, TreeId,
+    ErrorKind, IndexedTree, Open, Repository, RusticError, RusticResult, SnapshotOptions, TreeId,
 };
 
 /// Merges two snapshots, optionally relative to their common base snapshot.
@@ -35,6 +38,107 @@ pub fn merge<S: IndexedTree>(
         }
         Some(base) => three_way_merge(repo, ours, theirs, base),
     }
+}
+
+/// Tag prefix identifying the device (staging area) a snapshot belongs to.
+const DEVICE_TAG_PREFIX: &str = "device:";
+
+/// Tag prefix listing the parents of a snapshot.
+const PARENTS_TAG_PREFIX: &str = "parents:";
+
+/// Finds the common ancestor of two snapshots.
+///
+/// Snapshots are grouped by their `device:{id}` tag and ordered by time. The
+/// ancestor is the newest snapshot of `ours`' device that is also listed as a
+/// parent of `theirs`, or the newest snapshot of `theirs`' device that is
+/// listed as a parent of `ours`; the newer of the two wins.
+///
+/// The parent chain is not followed, so snapshots may be deleted without
+/// breaking the lookup. Returns `None` if no common ancestor is found.
+///
+/// # Arguments
+///
+/// * `repo` - The repository containing the snapshots
+/// * `ours` - One of the snapshots to compare
+/// * `theirs` - The other snapshot to compare
+///
+/// # Errors
+///
+/// * If the snapshots could not be read from the repository.
+pub fn find_common_ancestor<S: Open>(
+    repo: &Repository<S>,
+    ours: &SnapshotFile,
+    theirs: &SnapshotFile,
+) -> RusticResult<Option<SnapshotFile>> {
+    let snapshots = repo.get_all_snapshots()?;
+    Ok(common_ancestor(&snapshots, ours, theirs))
+}
+
+/// Finds the common ancestor of `ours` and `theirs` within `snapshots`.
+fn common_ancestor(
+    snapshots: &[SnapshotFile],
+    ours: &SnapshotFile,
+    theirs: &SnapshotFile,
+) -> Option<SnapshotFile> {
+    let mut by_device: BTreeMap<&str, Vec<&SnapshotFile>> = BTreeMap::new();
+    for snapshot in snapshots {
+        if let Some(device) = device_id(snapshot) {
+            by_device.entry(device).or_default().push(snapshot);
+        }
+    }
+    for group in by_device.values_mut() {
+        group.sort_by(|a, b| a.time.cmp(&b.time));
+    }
+
+    let our_parents = parent_ids(ours);
+    let their_parents = parent_ids(theirs);
+
+    let from_ours = device_id(ours)
+        .and_then(|device| by_device.get(device))
+        .and_then(|group| {
+            group
+                .iter()
+                .rev()
+                .find(|candidate| their_parents.contains(&candidate.id.to_string()))
+        });
+    let from_theirs = device_id(theirs)
+        .and_then(|device| by_device.get(device))
+        .and_then(|group| {
+            group
+                .iter()
+                .rev()
+                .find(|candidate| our_parents.contains(&candidate.id.to_string()))
+        });
+
+    match (from_ours, from_theirs) {
+        (Some(ours), Some(theirs)) => Some(if ours.time >= theirs.time {
+            (*ours).clone()
+        } else {
+            (*theirs).clone()
+        }),
+        (Some(snapshot), None) | (None, Some(snapshot)) => Some((*snapshot).clone()),
+        (None, None) => None,
+    }
+}
+
+/// Returns the device id of a snapshot, if it is tagged with one.
+fn device_id(snapshot: &SnapshotFile) -> Option<&str> {
+    snapshot
+        .tags
+        .iter()
+        .find_map(|tag| tag.strip_prefix(DEVICE_TAG_PREFIX))
+}
+
+/// Returns the ids listed in the `parents:` tags of a snapshot.
+fn parent_ids(snapshot: &SnapshotFile) -> HashSet<String> {
+    snapshot
+        .tags
+        .iter()
+        .filter_map(|tag| tag.strip_prefix(PARENTS_TAG_PREFIX))
+        .flat_map(|parents| parents.split('#'))
+        .filter(|parent| !parent.is_empty())
+        .map(ToString::to_string)
+        .collect()
 }
 
 fn three_way_merge<S: IndexedTree>(

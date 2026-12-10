@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use restic_shared_fs::merge;
+use restic_shared_fs::{find_common_ancestor, merge};
 use rustic_backend::BackendOptions;
 use rustic_core::{
     jiff::Zoned,
@@ -77,6 +77,28 @@ impl TestRepo {
 
     fn snapshot(&mut self, time_offset: u64) -> RusticResult<SnapshotFile> {
         let snapshot = self.snapshot_at(self.source.path(), time_offset)?;
+        self.refresh()?;
+        Ok(snapshot)
+    }
+
+    fn tagged_snapshot(
+        &mut self,
+        time_offset: u64,
+        tags: &[&str],
+    ) -> RusticResult<SnapshotFile> {
+        let mut options = SnapshotOptions::default()
+            .time(Zoned::now() - Duration::from_hours(1) + Duration::from_secs(time_offset));
+        for tag in tags {
+            options = options.add_tags(tag)?;
+        }
+        let snapshot = options.to_snapshot()?;
+        let snapshot = self.repo.backup(
+            &BackupOptions::default()
+                .parent_opts(rustic_core::ParentOptions::default().force(true))
+                .as_path(PathBuf::from_str("/").unwrap()),
+            &PathList::from_string(self.source.path().to_str().unwrap())?,
+            snapshot,
+        )?;
         self.refresh()?;
         Ok(snapshot)
     }
@@ -242,5 +264,61 @@ fn three_way_merge_reuses_nested_subtrees_and_symlinks() -> RusticResult<()> {
     ));
     test.repo
         .check_with_trees(rustic_core::CheckOptions::default(), vec![merged.tree])?;
+    Ok(())
+}
+
+#[test]
+fn finds_common_ancestor_across_devices() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "base");
+
+    let base = test.tagged_snapshot(0, &["device:alpha"])?;
+    let ours = test.tagged_snapshot(
+        10,
+        &["device:alpha", &format!("parents:{}", base.id)],
+    )?;
+    let theirs = test.tagged_snapshot(
+        20,
+        &["device:beta", &format!("parents:{}", base.id)],
+    )?;
+
+    let ancestor = find_common_ancestor(&test.repo, &ours, &theirs)?;
+    assert_eq!(ancestor.map(|snapshot| snapshot.id), Some(base.id));
+    Ok(())
+}
+
+#[test]
+fn common_ancestor_prefers_newest_matching_snapshot() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "base");
+
+    let first = test.tagged_snapshot(0, &["device:alpha"])?;
+    let second = test.tagged_snapshot(
+        10,
+        &["device:alpha", &format!("parents:{}", first.id)],
+    )?;
+    // `theirs` lists both alpha snapshots as parents; the newest one wins.
+    let theirs = test.tagged_snapshot(
+        20,
+        &[
+            "device:beta",
+            &format!("parents:{}#{}", first.id, second.id),
+        ],
+    )?;
+
+    let ancestor = find_common_ancestor(&test.repo, &second, &theirs)?;
+    assert_eq!(ancestor.map(|snapshot| snapshot.id), Some(second.id));
+    Ok(())
+}
+
+#[test]
+fn common_ancestor_is_none_without_shared_parent() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "base");
+
+    let ours = test.tagged_snapshot(0, &["device:alpha"])?;
+    let theirs = test.tagged_snapshot(10, &["device:beta"])?;
+
+    assert!(find_common_ancestor(&test.repo, &ours, &theirs)?.is_none());
     Ok(())
 }
