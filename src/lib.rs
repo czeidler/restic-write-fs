@@ -1,6 +1,10 @@
+pub mod fuse_fs;
+pub mod vfs;
+
 mod merge;
 mod sparse_stage;
 mod tree_editor;
 
+pub use fuse_fs::FuseFS;
 pub use merge::{find_common_ancestor, merge, merge_branches};
 pub use sparse_stage::SparseStage;

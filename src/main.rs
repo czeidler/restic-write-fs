@@ -1,0 +1,91 @@
+use std::{ffi::OsStr, path::PathBuf, process::ExitCode};
+
+use clap::Parser;
+use restic_shared_fs::{
+    FuseFS,
+    vfs::{FilePolicy, Vfs},
+};
+use rustic_backend::BackendOptions;
+use rustic_core::{CredentialOptions, Credentials, Repository, RepositoryOptions, RusticResult};
+
+/// Mount a restic repository as a read-only file system.
+#[derive(Debug, Parser)]
+#[command(name = "restic-shared-fs", version, about)]
+struct Cli {
+    /// Path to the restic repository to mount.
+    repository: PathBuf,
+
+    /// Path where the repository is mounted.
+    mountpoint: PathBuf,
+
+    /// Password of the repository.
+    ///
+    /// If not given, the password is read from `RUSTIC_PASSWORD` or prompted
+    /// for interactively.
+    #[arg(long, env = "RUSTIC_PASSWORD", hide_env_values = true)]
+    password: Option<String>,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> RusticResult<()> {
+    let repo = open_repository(&cli)?;
+    let snapshot = latest_snapshot(&repo)?;
+    let root = repo.node_from_snapshot_and_path(&snapshot, "")?;
+    let vfs = Vfs::from_dir_node(&root);
+
+    let fs = fuse_mt::FuseMT::new(FuseFS::new(repo, vfs, FilePolicy::Read), 1);
+    fuse_mt::mount(fs, &cli.mountpoint, &[OsStr::new("-o"), OsStr::new("ro")]).map_err(|err| {
+        rustic_core::RusticError::with_source(
+            rustic_core::ErrorKind::InputOutput,
+            "Failed to mount the repository at `{mountpoint}`.",
+            err,
+        )
+        .attach_context("mountpoint", cli.mountpoint.display().to_string())
+    })?;
+    Ok(())
+}
+
+/// Opens the repository given on the command line.
+fn open_repository(cli: &Cli) -> RusticResult<Repository<rustic_core::IndexedFullStatus>> {
+    let backends = BackendOptions::default()
+        .repository(cli.repository.to_string_lossy().to_string())
+        .to_backends()?;
+    let options = RepositoryOptions::default().no_cache(true);
+    let credentials = match &cli.password {
+        Some(password) => Credentials::password(password),
+        None => CredentialOptions::default().credentials()?.ok_or_else(|| {
+            rustic_core::RusticError::new(
+                rustic_core::ErrorKind::Credentials,
+                "No repository password given. Pass `--password` or set `RUSTIC_PASSWORD`.",
+            )
+        })?,
+    };
+    Repository::new(&options, &backends)?
+        .open(&credentials)?
+        .to_indexed()
+}
+
+/// Returns the latest snapshot in the repository.
+fn latest_snapshot(
+    repo: &Repository<rustic_core::IndexedFullStatus>,
+) -> RusticResult<rustic_core::repofile::SnapshotFile> {
+    repo.get_all_snapshots()?
+        .into_iter()
+        .max_by_key(|snapshot| snapshot.time.clone())
+        .ok_or_else(|| {
+            rustic_core::RusticError::new(
+                rustic_core::ErrorKind::InvalidInput,
+                "Repository contains no snapshot to mount.",
+            )
+        })
+}

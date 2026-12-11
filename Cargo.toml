@@ -1,18 +1,33 @@
 [package]
 name = "restic_shared_fs"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
+
+[[bin]]
+name = "restic-shared-fs"
+path = "src/main.rs"
 
 [dependencies]
+clap = { version = "4", features = ["derive", "env"] }
 human_ids = "0.1"
+rustic_backend = { version = "0.8", default-features = false }
 rustic_core = { path = "vendored/rustic_core/crates/core", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# vfs:
+fuse_mt = "0.6"
+runtime-format = "0.1.3"
+# errors
+displaydoc = "0.2.7"
+strum = { version = "0.28.0", features = ["derive"] }
+thiserror = "2.0.21"
+
+[target.'cfg(not(windows))'.dependencies]
+libc = "0.2.180"
 
 [patch.crates-io]
 # Replace "crate-name" with the exact name of the package
 rustic_core = { path = "vendored/rustic_core/crates/core" }
 
 [dev-dependencies]
-rustic_backend = { version = "0.8", default-features = false }
 tempfile = "3"
