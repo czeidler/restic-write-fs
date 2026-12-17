@@ -1,17 +1,19 @@
 use std::{
     collections::BTreeSet,
-    fs,
+    fs::{self, File},
+    io,
     path::{Component, Path, PathBuf},
 };
 
-use serde::{Deserialize, Serialize};
+use libc::creat;
 use rustic_core::{
+    DataId, ErrorKind, IndexedFull, IndexedTree, LsOptions, Open, Repository, RusticError,
+    RusticResult,
     jiff::{Timestamp, Unit, Zoned},
     repofile::{Metadata, Node, NodeType, SnapshotFile, SnapshotSummary},
     shared_fs::save_blobs,
-    DataId, ErrorKind, IndexedFull, IndexedTree, LsOptions, Open, Repository, RusticError,
-    RusticResult,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::tree_editor::TreeEditor;
 
@@ -200,6 +202,49 @@ impl SparseStage {
     /// * If `path` is not a valid relative snapshot path.
     pub fn staged_path(&self, path: impl AsRef<Path>) -> RusticResult<PathBuf> {
         Ok(self.files_directory().join(relative_path(path.as_ref())?))
+    }
+
+    /// Creates a file in the stage in write mode
+    /// It creates all parent dirs
+    pub fn open_file(&self, path: impl AsRef<Path>) -> RusticResult<File> {
+        let path = relative_path(path.as_ref())?;
+        let destination = self.files_directory().join(&path);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to create staging directory `{parent}`.",
+                    err,
+                )
+                .attach_context("path", parent.display().to_string())
+            })?;
+        }
+        File::options()
+            .create(true)
+            .open(&destination)
+            .map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to open file `{destination}`.",
+                    err,
+                )
+                .attach_context("path", destination.display().to_string())
+            })
+    }
+
+    pub fn try_open_file(&self, path: impl AsRef<Path>) -> RusticResult<Option<File>> {
+        let path = relative_path(path.as_ref())?;
+        let destination = self.files_directory().join(&path);
+        match File::options().write(true).open(&destination) {
+            Ok(f) => Ok(Some(f)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to open file `{destination}`.",
+                err,
+            )
+            .attach_context("path", destination.display().to_string())),
+        }
     }
 
     /// Stages the local file `source` as `path` in the snapshot.
@@ -430,9 +475,7 @@ impl SparseStage {
         snapshot.parent = Some(self.snapshot.id);
         snapshot.tree = _tree_id;
         snapshot.tags.add(format!("device:{}", self.id));
-        snapshot
-            .tags
-            .add(format!("parents:{}", self.snapshot.id));
+        snapshot.tags.add(format!("parents:{}", self.snapshot.id));
         // Ensure the new snapshot sorts strictly after the base snapshot, so it
         // is always newer than the snapshot it was derived from.
         let now = Zoned::now();
