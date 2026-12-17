@@ -4,6 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use bytes::Bytes;
 use rustic_core::{
     BlobId, DataId, ErrorKind, IndexedFull, Repository, RusticError, RusticResult,
     repofile::{BlobType, Node, Tree},
@@ -60,6 +61,56 @@ impl Cache {
     fn blob_path(&self, hash: &str) -> PathBuf {
         let (prefix, _) = hash.split_at(hash.len().min(2));
         self.blobs_directory().join(prefix).join(hash)
+    }
+
+    /// Reads the blob with the given id from the cache.
+    ///
+    /// Returns `None` if the blob is not cached.
+    ///
+    /// # Errors
+    ///
+    /// * If the cached blob could not be read.
+    pub fn read_blob(&self, id: &DataId) -> RusticResult<Option<Bytes>> {
+        let blob = self.blob_path(id.to_hex().as_str());
+        if !blob.is_file() {
+            return Ok(None);
+        }
+        let data = fs::read(&blob).map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to read cached blob `{blob}`.",
+                err,
+            )
+            .attach_context("path", blob.display().to_string())
+        })?;
+        Ok(Some(data.into()))
+    }
+
+    /// Writes the blob with the given id into the cache.
+    ///
+    /// # Errors
+    ///
+    /// * If the blob could not be written.
+    pub fn write_blob(&self, id: &DataId, data: &[u8]) -> RusticResult<()> {
+        let blob = self.blob_path(id.to_hex().as_str());
+        if let Some(parent) = blob.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to create cache blob directory `{parent}`.",
+                    err,
+                )
+                .attach_context("path", parent.display().to_string())
+            })?;
+        }
+        fs::write(&blob, data).map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to write cached blob `{blob}`.",
+                err,
+            )
+            .attach_context("path", blob.display().to_string())
+        })
     }
 
     /// Clears the current paths directory, then recursively iterates through the tree and
@@ -256,26 +307,8 @@ impl Cache {
     ) -> RusticResult<()> {
         for (index, id) in file_content.iter().enumerate() {
             let data = repo.get_blob_cached(&BlobId::from(**id), BlobType::Data)?;
-            let hash = id.to_hex().as_str().to_string();
-            let blob = self.blob_path(&hash);
-            if let Some(parent) = blob.parent() {
-                fs::create_dir_all(parent).map_err(|err| {
-                    RusticError::with_source(
-                        ErrorKind::InputOutput,
-                        "Failed to create cache blob directory `{parent}`.",
-                        err,
-                    )
-                    .attach_context("path", parent.display().to_string())
-                })?;
-            }
-            fs::write(&blob, &data).map_err(|err| {
-                RusticError::with_source(
-                    ErrorKind::InputOutput,
-                    "Failed to write cached blob `{blob}`.",
-                    err,
-                )
-                .attach_context("path", blob.display().to_string())
-            })?;
+            self.write_blob(id, &data)?;
+            let blob = self.blob_path(id.to_hex().as_str());
             self.link_blob(&blob, &path.join(index.to_string()))?;
         }
         Ok(())
