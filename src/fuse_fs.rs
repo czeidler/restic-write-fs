@@ -15,7 +15,8 @@ use rustic_core::{
 
 use fuse_mt::{
     CallbackResult, DirectoryEntry, FileAttr, FileType, FilesystemMT, RequestInfo, ResultData,
-    ResultEmpty, ResultEntry, ResultOpen, ResultReaddir, ResultSlice, ResultXattr, Xattr,
+    ResultEmpty, ResultEntry, ResultOpen, ResultReaddir, ResultSlice, ResultWrite, ResultXattr,
+    Xattr,
 };
 
 use crate::{
@@ -203,6 +204,36 @@ impl FilesystemMT for FuseFS {
             return callback(Ok(&data));
         }
         callback(Err(libc::ENOSYS))
+    }
+
+    fn write(
+        &self,
+        _req: RequestInfo,
+        path: &Path,
+        fh: u64,
+        offset: u64,
+        data: Vec<u8>,
+        _flags: u32,
+    ) -> ResultWrite {
+        if matches!(self.file_policy, FilePolicy::Forbidden) {
+            return Err(libc::ENOTSUP);
+        }
+        let offset = usize::try_from(offset).map_err(|_| libc::EINVAL)?;
+        let open_files = self.open_files.read().unwrap();
+        let Some(file) = open_files.get(&fh) else {
+            return Err(libc::EBADF);
+        };
+        let written = file
+            .write_file_at(
+                &self.repo,
+                &self.cache,
+                &self.staging_area,
+                path,
+                offset,
+                &data,
+            )
+            .map_err(|_| libc::EIO)?;
+        u32::try_from(written).map_err(|_| libc::EIO)
     }
 
     fn opendir(&self, _req: RequestInfo, _path: &Path, _flags: u32) -> ResultOpen {

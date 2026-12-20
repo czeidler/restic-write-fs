@@ -1,6 +1,7 @@
 use std::{
     fs::File,
-    io::{Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom, Write},
+    path::Path,
     sync::RwLock,
 };
 
@@ -10,7 +11,7 @@ use rustic_core::{
     repofile::{BlobType, Node},
 };
 
-use crate::cache::Cache;
+use crate::{SparseStage, cache::Cache};
 
 pub struct VFSFile {
     /// Starts as a ReadFile and gets lazyly upgrade to a WriteableFile on the first write
@@ -95,6 +96,88 @@ impl VFSFile {
             }
             VFSOpenFile::ReadFile(open_file) => open_file.read_at(repo, cache, offset, length),
         }
+    }
+
+    /// Writes `data` at `offset` into the file.
+    ///
+    /// A file starts as a [`VFSOpenFile::ReadFile`]. On the first write it is
+    /// upgraded to a [`VFSOpenFile::WriteFile`]: the current contents are fully
+    /// retrieved into the cache and copied into the staging area, then the
+    /// write is applied to the staged file.
+    ///
+    /// # Arguments
+    ///
+    /// * `repo` - The repository to read uncached blobs from
+    /// * `cache` - The cache to read blobs from
+    /// * `staging_area` - The staging area holding modified files
+    /// * `path` - The path of the file within the snapshot
+    /// * `offset` - The offset to write at
+    /// * `data` - The data to write
+    ///
+    /// # Errors
+    ///
+    /// * If the file could not be upgraded to a staged file.
+    /// * If the data could not be written.
+    ///
+    /// # Returns
+    ///
+    /// The number of bytes written.
+    pub fn write_file_at<S: IndexedFull>(
+        &self,
+        repo: &Repository<S>,
+        cache: &Cache,
+        staging_area: &SparseStage,
+        path: &Path,
+        offset: usize,
+        data: &[u8],
+    ) -> RusticResult<usize> {
+        let mut file = self.file.write().unwrap();
+        if let VFSOpenFile::ReadFile(open_file) = &*file {
+            let staged = Self::stage_file(repo, cache, staging_area, path, open_file)?;
+            *file = VFSOpenFile::WriteFile(staged);
+        }
+        let VFSOpenFile::WriteFile(file) = &mut *file else {
+            unreachable!("file was upgraded to a WriteFile");
+        };
+        file.seek(SeekFrom::Start(offset as u64)).map_err(|err| {
+            RusticError::with_source(ErrorKind::InputOutput, "Failed to seek in staged file.", err)
+        })?;
+        file.write_all(data).map_err(|err| {
+            RusticError::with_source(ErrorKind::InputOutput, "Failed to write staged file.", err)
+        })?;
+        Ok(data.len())
+    }
+
+    /// Copies the contents of `open_file` into the staging area.
+    ///
+    /// All blobs are first retrieved into the cache, then the file is written
+    /// into the staging area.
+    fn stage_file<S: IndexedFull>(
+        repo: &Repository<S>,
+        cache: &Cache,
+        staging_area: &SparseStage,
+        path: &Path,
+        open_file: &CachedOpenFile,
+    ) -> RusticResult<File> {
+        let mut staged = staging_area.open_file(path)?;
+        for id in &open_file.content {
+            let data = match cache.read_blob(id)? {
+                Some(data) => data,
+                None => {
+                    let data = repo.get_blob_cached(&BlobId::from(*id), BlobType::Data)?;
+                    cache.write_blob(id, &data)?;
+                    data
+                }
+            };
+            staged.write_all(&data).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to write staged file.",
+                    err,
+                )
+            })?;
+        }
+        Ok(staged)
     }
 }
 
