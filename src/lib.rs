@@ -1,7 +1,7 @@
 pub mod cache;
 pub mod fuse_fs;
 pub mod vfs;
-mod vfs_file;
+pub mod vfs_file;
 
 mod merge;
 mod sparse_stage;

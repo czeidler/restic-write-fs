@@ -1,35 +1,101 @@
-use std::{fs::File, sync::RwLock};
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    sync::RwLock,
+};
 
 use bytes::{Bytes, BytesMut};
 use rustic_core::{
     BlobId, DataId, ErrorKind, IndexedFull, Repository, RusticError, RusticResult,
     repofile::{BlobType, Node},
-    vfs::OpenFile,
 };
 
-use crate::{SparseStage, cache::Cache};
+use crate::cache::Cache;
 
-struct VFSFile {
+pub struct VFSFile {
     /// Starts as a ReadFile and gets lazyly upgrade to a WriteableFile on the first write
     file: RwLock<VFSOpenFile>,
 }
 
 enum VFSOpenFile {
     /// Reads data from the cache and falls back to the restic file
-    ReadFile(OpenFile),
+    ReadFile(CachedOpenFile),
     /// A writeable file in the staging area
     WriteFile(File),
 }
 
 impl VFSFile {
-    /*pub fn read_file_at(
+    /// Creates a new read-only file backed by the cache and the repository.
+    ///
+    /// # Arguments
+    ///
+    /// * `repo` - The repository to read uncached blobs from
+    /// * `node` - The node describing the file
+    ///
+    /// # Errors
+    ///
+    /// * If the index for the needed data blobs cannot be read.
+    pub fn new<S: IndexedFull>(repo: &Repository<S>, node: &Node) -> RusticResult<Self> {
+        let open_file = CachedOpenFile::from_node(repo, node)?;
+        Ok(Self {
+            file: RwLock::new(VFSOpenFile::ReadFile(open_file)),
+        })
+    }
+
+    /// Reads either from WriteFile (staging area) of ReadFile (cache or restic)
+    ///
+    /// # Arguments
+    ///
+    /// * `repo` - The repository to read uncached blobs from
+    /// * `cache` - The cache to read blobs from
+    /// * `staging_area` - The staging area holding modified files. The staged
+    ///   file is already held by the `WriteFile` variant, so this is currently
+    ///   unused.
+    /// * `offset` - The offset to read from
+    /// * `length` - The number of bytes to read
+    ///
+    /// # Errors
+    ///
+    /// * If the file could not be read.
+    pub fn read_file_at<S: IndexedFull>(
         &self,
+        repo: &Repository<S>,
         cache: &Cache,
-        staging_area: &SparseStage,
         offset: usize,
         length: usize,
     ) -> RusticResult<Bytes> {
-    }*/
+        let mut file = self.file.write().unwrap();
+        match &mut *file {
+            VFSOpenFile::WriteFile(file) => {
+                file.seek(SeekFrom::Start(offset as u64)).map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to seek in staged file.",
+                        err,
+                    )
+                })?;
+                let mut buffer = vec![0; length];
+                let mut read = 0;
+                while read < length {
+                    match file.read(&mut buffer[read..]) {
+                        Ok(0) => break,
+                        Ok(n) => read += n,
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(err) => {
+                            return Err(RusticError::with_source(
+                                ErrorKind::InputOutput,
+                                "Failed to read staged file.",
+                                err,
+                            ));
+                        }
+                    }
+                }
+                buffer.truncate(read);
+                Ok(buffer.into())
+            }
+            VFSOpenFile::ReadFile(open_file) => open_file.read_at(repo, cache, offset, length),
+        }
+    }
 }
 
 // helper struct holding blob startpoints of the content

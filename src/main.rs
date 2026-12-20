@@ -43,7 +43,8 @@ fn run(cli: Cli) -> RusticResult<()> {
     let root = repo.node_from_snapshot_and_path(&snapshot, "")?;
     let vfs = Vfs::from_dir_node(&root);
 
-    let fs = fuse_mt::FuseMT::new(FuseFS::new(repo, vfs, FilePolicy::Read), 1);
+    let base_dir = cli.repository.join("writefs");
+    let fs = fuse_mt::FuseMT::new(FuseFS::new(repo, vfs, base_dir, FilePolicy::Read)?, 1);
     fuse_mt::mount(fs, &cli.mountpoint, &[OsStr::new("-o"), OsStr::new("ro")]).map_err(|err| {
         rustic_core::RusticError::with_source(
             rustic_core::ErrorKind::InputOutput,

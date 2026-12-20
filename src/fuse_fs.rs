@@ -9,9 +9,8 @@ use std::{
 };
 
 use rustic_core::{
-    IndexedFullStatus, Repository,
+    IndexedFullStatus, Repository, RusticResult,
     repofile::{Node, NodeType},
-    vfs::OpenFile,
 };
 
 use fuse_mt::{
@@ -19,29 +18,56 @@ use fuse_mt::{
     ResultEmpty, ResultEntry, ResultOpen, ResultReaddir, ResultSlice, ResultXattr, Xattr,
 };
 
-use crate::vfs::{FilePolicy, Vfs};
+use crate::{
+    SparseStage,
+    cache::Cache,
+    vfs::{FilePolicy, Vfs},
+    vfs_file::VFSFile,
+};
 
 type IndexedRepo = Repository<IndexedFullStatus>;
 
 pub struct FuseFS {
     repo: IndexedRepo,
     vfs: Vfs,
-    open_files: RwLock<BTreeMap<u64, OpenFile>>,
+    cache: Cache,
+    /// Staging area for modified files. Not yet used by the read-only paths.
+    #[allow(dead_code)]
+    staging_area: SparseStage,
+    open_files: RwLock<BTreeMap<u64, VFSFile>>,
     now: SystemTime,
     file_policy: FilePolicy,
 }
 
 impl FuseFS {
-    pub fn new(repo: IndexedRepo, vfs: Vfs, file_policy: FilePolicy) -> Self {
+    /// Creates a new file system.
+    ///
+    /// The cache is stored in `{base_dir}/cache` and the staging area in
+    /// `{base_dir}/staging`.
+    ///
+    /// # Errors
+    ///
+    /// * If the cache or staging area could not be created.
+    pub fn new(
+        repo: IndexedRepo,
+        vfs: Vfs,
+        base_dir: impl Into<std::path::PathBuf>,
+        file_policy: FilePolicy,
+    ) -> RusticResult<Self> {
+        let base_dir = base_dir.into();
+        let cache = Cache::new(base_dir.join("cache"))?;
+        let staging_area = SparseStage::new(base_dir.join("staging"), &repo)?;
         let open_files = RwLock::new(BTreeMap::new());
 
-        Self {
+        Ok(Self {
             repo,
             vfs,
+            cache,
+            staging_area,
             open_files,
             now: SystemTime::now(),
             file_policy,
-        }
+        })
     }
 
     fn node_from_path(&self, path: &Path) -> Result<Node, i32> {
@@ -137,11 +163,11 @@ impl FilesystemMT for FuseFS {
             return Err(libc::ENOTSUP);
         }
         let node = self.node_from_path(path)?;
-        let open = self.repo.open_file(&node).map_err(|_| libc::ENOSYS)?;
+        let file = VFSFile::new(&self.repo, &node).map_err(|_| libc::ENOSYS)?;
         let fh = {
             let mut open_files = self.open_files.write().unwrap();
             let fh = open_files.last_key_value().map_or(0, |(fh, _)| *fh + 1);
-            _ = open_files.insert(fh, open);
+            _ = open_files.insert(fh, file);
             fh
         };
         Ok((fh, 0))
@@ -170,10 +196,9 @@ impl FilesystemMT for FuseFS {
         callback: impl FnOnce(ResultSlice<'_>) -> CallbackResult,
     ) -> CallbackResult {
         if let Ok(offset_usize) = usize::try_from(offset)
-            && let Some(open_file) = self.open_files.read().unwrap().get(&fh)
-            && let Ok(data) = self
-                .repo
-                .read_file_at(open_file, offset_usize, size as usize)
+            && let Some(file) = self.open_files.read().unwrap().get(&fh)
+            && let Ok(data) =
+                file.read_file_at(&self.repo, &self.cache, offset_usize, size as usize)
         {
             return callback(Ok(&data));
         }
