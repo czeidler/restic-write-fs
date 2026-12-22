@@ -328,54 +328,6 @@ impl SparseStage {
         })
     }
 
-    /// Reads the staged version of `path`.
-    ///
-    /// If the file was added or modified, the staged contents are returned.
-    /// Otherwise the contents are read from the snapshot. Reading a path that
-    /// is marked as deleted or does not exist fails.
-    ///
-    /// # Arguments
-    ///
-    /// * `repo` - The repository containing the base snapshot
-    /// * `path` - The path within the snapshot
-    ///
-    /// # Errors
-    ///
-    /// * If `path` is not a valid relative snapshot path.
-    /// * If the file is marked as deleted or does not exist.
-    /// * If the file could not be read.
-    pub fn read<S: IndexedFull>(
-        &self,
-        repo: &Repository<S>,
-        path: impl AsRef<Path>,
-    ) -> RusticResult<Vec<u8>> {
-        let path = relative_path(path.as_ref())?;
-        if self.is_deleted(&path) {
-            return Err(RusticError::new(
-                ErrorKind::InvalidInput,
-                "File `{path}` is marked as deleted in the staging area.",
-            )
-            .attach_context("path", path.display().to_string()));
-        }
-
-        let staged = self.files_directory().join(&path);
-        if staged.is_file() {
-            return fs::read(&staged).map_err(|err| {
-                RusticError::with_source(
-                    ErrorKind::InputOutput,
-                    "Failed to read staged file `{staged}`.",
-                    err,
-                )
-                .attach_context("path", staged.display().to_string())
-            });
-        }
-
-        let node = self.snapshot_node(repo, &path)?;
-        let mut contents = Vec::new();
-        repo.dump(&node, &mut contents)?;
-        Ok(contents)
-    }
-
     /// Writes all staged changes into the repository and stores a new snapshot.
     ///
     /// Added and modified files are read from `files_directory`, with files in
@@ -483,42 +435,6 @@ impl SparseStage {
         Ok(insert_snapshot)
     }
 
-    /// Strips the snapshot's backup root from an absolute path.
-    fn relative_to_root(&self, path: &Path) -> PathBuf {
-        self.snapshot
-            .paths
-            .iter()
-            .filter_map(|root| {
-                path.strip_prefix(root)
-                    .or_else(|_| path.strip_prefix(root.trim_start_matches('/')))
-                    .ok()
-            })
-            .min_by_key(|path| path.components().count())
-            .unwrap_or(path)
-            .to_path_buf()
-    }
-
-    /// Returns the node of `path` from the base snapshot.
-    fn snapshot_node<S: IndexedTree>(
-        &self,
-        repo: &Repository<S>,
-        path: &Path,
-    ) -> RusticResult<Node> {
-        let root = repo.node_from_snapshot_and_path(&self.snapshot, "")?;
-        repo.ls(&root, &LsOptions::default())?
-            .filter_map(Result::ok)
-            .find_map(|(candidate, node)| {
-                (self.relative_to_root(&candidate) == path).then_some(node)
-            })
-            .ok_or_else(|| {
-                RusticError::new(
-                    ErrorKind::InvalidInput,
-                    "File `{path}` not found in snapshot.",
-                )
-                .attach_context("path", path.display().to_string())
-            })
-    }
-
     /// Builds the node for a staged file, storing its contents as data blobs.
     /// Builds the node for a staged file, storing its contents as data blobs.
     ///
@@ -578,7 +494,7 @@ impl SparseStage {
     }
 
     /// Returns whether `path` is marked as deleted.
-    fn is_deleted(&self, path: &Path) -> bool {
+    pub fn is_deleted(&self, path: &Path) -> bool {
         self.deleted_directory().join(path).exists()
     }
 

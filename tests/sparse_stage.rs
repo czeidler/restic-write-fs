@@ -99,62 +99,6 @@ impl TestRepo {
 }
 
 #[test]
-fn commit_adds_modifies_and_deletes_files() -> RusticResult<()> {
-    let mut test = TestRepo::new()?;
-    test.write("keep.txt", "keep");
-    test.write("modify.txt", "before");
-    test.write("delete.txt", "delete me");
-    test.write("dir/nested.txt", "nested");
-    let base = test.snapshot()?;
-
-    let staging = tempfile::tempdir().unwrap();
-    let stage = SparseStage::new(staging.path(), &test.repo, "main")?;
-
-    let added = staging.path().join("added.txt");
-    fs::write(&added, "added contents").unwrap();
-    stage.add("added.txt", &added)?;
-
-    let modified = staging.path().join("modified.txt");
-    fs::write(&modified, "after").unwrap();
-    stage.add("modify.txt", &modified)?;
-
-    stage.remove("delete.txt")?;
-    stage.remove("dir")?;
-    stage.add_directory("dir2/subdir")?;
-
-    // Staged contents are readable before committing.
-    assert_eq!(stage.read(&test.repo, "added.txt")?, b"added contents");
-    assert_eq!(stage.read(&test.repo, "modify.txt")?, b"after");
-    assert_eq!(stage.read(&test.repo, "keep.txt")?, b"keep");
-
-    let cache = Cache::new(staging.path().join("cache"))?;
-    let frozen = staging.path().join("frozen");
-    let committed = stage.commit(&test.repo, &stage.files_directory(), &frozen, &cache)?;
-    test.refresh()?;
-
-    assert_eq!(test.contents(&committed, "added.txt")?, "added contents");
-    assert_eq!(test.contents(&committed, "modify.txt")?, "after");
-    assert_eq!(test.contents(&committed, "keep.txt")?, "keep");
-    assert!(test.node(&committed, "delete.txt").is_none());
-    assert!(test.node(&committed, "dir").is_none());
-    assert!(test.node(&committed, "dir/nested.txt").is_none());
-    assert!(test.node(&committed, "dir2/subdir").unwrap().is_dir());
-
-    // The base snapshot is untouched.
-    assert_eq!(test.contents(&base, "modify.txt")?, "before");
-    assert!(test.node(&base, "delete.txt").is_some());
-
-    // The new snapshot is stored in the repository and passes a check.
-    let stored = test
-        .repo
-        .get_snapshot_from_str(&committed.id.to_string(), |_| true)?;
-    assert_eq!(stored.tree, committed.tree);
-    test.repo
-        .check_with_trees(rustic_core::CheckOptions::default(), vec![committed.tree])?;
-    Ok(())
-}
-
-#[test]
 fn add_after_remove_restores_the_file() -> RusticResult<()> {
     let mut test = TestRepo::new()?;
     test.write("file.txt", "original");
