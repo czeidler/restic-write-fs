@@ -94,7 +94,7 @@ impl FuseFS {
             }
         }
 
-        let snapshot = self.staging_area.commit_with_frozen(
+        let snapshot = self.staging_area.commit(
             &self.repo,
             &self.staging_area.files_directory(),
             &frozen_directory,

@@ -5,13 +5,11 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use libc::creat;
 use rustic_core::{
     DataId, ErrorKind, IndexedFull, IndexedTree, LsOptions, Open, Repository, RusticError,
     RusticResult,
     jiff::{Timestamp, Unit, Zoned},
     repofile::{Metadata, Node, NodeType, SnapshotFile, SnapshotSummary},
-    shared_fs::save_blobs,
 };
 use serde::{Deserialize, Serialize};
 
@@ -434,13 +432,22 @@ impl SparseStage {
 
     /// Writes all staged changes into the repository and stores a new snapshot.
     ///
-    /// Added and modified files are chunked and stored as data blobs, deleted
-    /// paths are removed from the tree. Unchanged subtrees are reused, so only
-    /// the trees along the changed paths are written.
+    /// Added and modified files are read from `files_directory`, with files in
+    /// `frozen_directory` taking precedence. This gives a consistent
+    /// point-in-time view while writes continue in the live staging directory.
+    ///
+    /// Every chunk written to the repository is also stored into `cache`, so
+    /// just-uploaded files can be read back without downloading them again.
+    ///
+    /// Deleted paths are removed from the tree. Unchanged subtrees are reused,
+    /// so only the trees along the changed paths are written.
     ///
     /// # Arguments
     ///
     /// * `repo` - The repository to write to
+    /// * `files_directory` - The live staging directory holding added/modified files
+    /// * `frozen_directory` - The directory holding frozen files being uploaded
+    /// * `cache` - The cache to fill with the uploaded blobs
     ///
     /// # Errors
     ///
@@ -453,67 +460,9 @@ impl SparseStage {
     pub fn commit<S: Open + IndexedTree>(
         &self,
         repo: &Repository<S>,
-    ) -> RusticResult<SnapshotFile> {
-        self.commit_inner(repo, &self.files_directory(), None)
-    }
-
-    /// Writes all staged changes into the repository and stores a new snapshot.
-    ///
-    /// Like [`SparseStage::commit`], but every chunk written to the repository
-    /// is also stored into `cache`. Files which were just uploaded can then be
-    /// read from the cache without downloading them again.
-    ///
-    /// # Arguments
-    ///
-    /// * `repo` - The repository to write to
-    /// * `cache` - The cache to fill with the uploaded blobs
-    ///
-    /// # Errors
-    ///
-    /// * If a staged file could not be read or written to the repository.
-    /// * If the new snapshot could not be saved.
-    ///
-    /// # Returns
-    ///
-    /// The newly saved snapshot.
-    pub fn commit_cached<S: Open + IndexedTree>(
-        &self,
-        repo: &Repository<S>,
-        cache: &crate::cache::Cache,
-    ) -> RusticResult<SnapshotFile> {
-        self.commit_inner(repo, &self.files_directory(), Some(cache))
-    }
-
-    /// Commits the staged files from `files_directory`, reading frozen files
-    /// from `frozen_directory` when present there.
-    ///
-    /// Frozen files take precedence over the live staging directory, so the
-    /// frozen point-in-time view is what gets committed.
-    pub fn commit_with_frozen<S: Open + IndexedTree>(
-        &self,
-        repo: &Repository<S>,
         files_directory: &Path,
         frozen_directory: &Path,
         cache: &crate::cache::Cache,
-    ) -> RusticResult<SnapshotFile> {
-        self.commit_inner_merged(repo, files_directory, Some(frozen_directory), Some(cache))
-    }
-
-    fn commit_inner<S: Open + IndexedTree>(
-        &self,
-        repo: &Repository<S>,
-        files_directory: &Path,
-        cache: Option<&crate::cache::Cache>,
-    ) -> RusticResult<SnapshotFile> {
-        self.commit_inner_merged(repo, files_directory, None, cache)
-    }
-
-    fn commit_inner_merged<S: Open + IndexedTree>(
-        &self,
-        repo: &Repository<S>,
-        files_directory: &Path,
-        frozen_directory: Option<&Path>,
-        cache: Option<&crate::cache::Cache>,
     ) -> RusticResult<SnapshotFile> {
         let mut summary = SnapshotSummary::default();
         let mut editor = TreeEditor::new(repo, self.snapshot.tree)?;
@@ -523,16 +472,12 @@ impl SparseStage {
         }
 
         let mut paths = collect_paths(files_directory)?;
-        if let Some(frozen_directory) = frozen_directory {
-            paths.extend(collect_paths(frozen_directory)?);
-        }
+        paths.extend(collect_paths(frozen_directory)?);
         for path in paths {
             let mut local = files_directory.join(&path);
-            if let Some(frozen_directory) = frozen_directory {
-                let frozen = frozen_directory.join(&path);
-                if frozen.exists() {
-                    local = frozen;
-                }
+            let frozen = frozen_directory.join(&path);
+            if frozen.exists() {
+                local = frozen;
             }
             if local.is_dir() {
                 let Some(file_name) = path.file_name() else {
@@ -544,12 +489,7 @@ impl SparseStage {
                 let node = Node::new_node(file_name, NodeType::Dir, Metadata::default());
                 editor.insert(path, node)?;
             } else {
-                let node = match cache {
-                    Some(cache) => {
-                        self.file_node_cached(repo, cache, &local, &path, &mut summary)?
-                    }
-                    None => self.file_node(repo, &local, &path, &mut summary)?,
-                };
+                let node = self.file_node(repo, cache, &local, &path, &mut summary)?;
                 editor.insert(path, node)?;
             }
         }
@@ -634,56 +574,11 @@ impl SparseStage {
     }
 
     /// Builds the node for a staged file, storing its contents as data blobs.
-    fn file_node<S: IndexedTree>(
-        &self,
-        repo: &Repository<S>,
-        local: &Path,
-        path: &Path,
-        summary: &mut SnapshotSummary,
-    ) -> RusticResult<Node> {
-        let metadata = fs::metadata(local).map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::InputOutput,
-                "Failed to read metadata of staged file `{local}`.",
-                err,
-            )
-            .attach_context("path", local.display().to_string())
-        })?;
-        let file = fs::File::open(local).map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::InputOutput,
-                "Failed to open staged file `{local}`.",
-                err,
-            )
-            .attach_context("path", local.display().to_string())
-        })?;
-        let size = metadata.len();
-        let content: Vec<DataId> = save_blobs(repo, file, size, summary)?;
-
-        let name = path.file_name().ok_or_else(|| {
-            RusticError::new(
-                ErrorKind::InvalidInput,
-                "Staged path `{path}` has no file name.",
-            )
-            .attach_context("path", path.display().to_string())
-        })?;
-        let mut node = Node::new_node(name, NodeType::File, Metadata::default());
-        node.meta.size = size;
-        node.meta.mtime = metadata
-            .modified()
-            .ok()
-            .map(|time| Timestamp::try_from(time).ok())
-            .flatten();
-
-        node.content = Some(content);
-        Ok(node)
-    }
-
     /// Builds the node for a staged file, storing its contents as data blobs.
     ///
     /// Every chunk written to the repository is also stored into `cache`, so
     /// the just-uploaded data does not need to be downloaded again.
-    fn file_node_cached<S: IndexedTree>(
+    fn file_node<S: IndexedTree>(
         &self,
         repo: &Repository<S>,
         cache: &crate::cache::Cache,
@@ -731,11 +626,6 @@ impl SparseStage {
         Ok(node)
     }
 
-    /// Returns the relative paths of all staged files.
-    fn staged_paths(&self) -> RusticResult<BTreeSet<PathBuf>> {
-        collect_paths(&self.files_directory())
-    }
-
     /// Returns the relative paths of all deletion markers.
     fn deleted_paths(&self) -> RusticResult<BTreeSet<PathBuf>> {
         collect_paths(&self.deleted_directory())
@@ -761,31 +651,6 @@ impl SparseStage {
         }
         Ok(())
     }
-}
-
-/// Builds a file [`Node`] for a file on disk at `local`, named after `path`.
-///
-/// The content ids are not filled in; this is meant for reading the file back
-/// through the snapshot after its content has been uploaded.
-pub(crate) fn node_from_path(local: &Path, path: &Path) -> RusticResult<Node> {
-    let metadata = fs::metadata(local).map_err(|err| {
-        RusticError::with_source(
-            ErrorKind::InputOutput,
-            "Failed to read metadata of `{local}`.",
-            err,
-        )
-        .attach_context("path", local.display().to_string())
-    })?;
-    let name = path.file_name().ok_or_else(|| {
-        RusticError::new(
-            ErrorKind::InvalidInput,
-            "Staged path `{path}` has no file name.",
-        )
-        .attach_context("path", path.display().to_string())
-    })?;
-    let mut node = Node::new_node(name, NodeType::File, Metadata::default());
-    node.meta.size = metadata.len();
-    Ok(node)
 }
 
 /// Validates and normalizes a relative snapshot path.

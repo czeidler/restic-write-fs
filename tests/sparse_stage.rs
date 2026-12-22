@@ -4,7 +4,7 @@ use std::{
     str::FromStr,
 };
 
-use restic_shared_fs::SparseStage;
+use restic_shared_fs::{cache::Cache, SparseStage};
 use rustic_backend::BackendOptions;
 use rustic_core::{
     repofile::{MasterKey, SnapshotFile},
@@ -127,7 +127,9 @@ fn commit_adds_modifies_and_deletes_files() -> RusticResult<()> {
     assert_eq!(stage.read(&test.repo, "modify.txt")?, b"after");
     assert_eq!(stage.read(&test.repo, "keep.txt")?, b"keep");
 
-    let committed = stage.commit(&test.repo)?;
+    let cache = Cache::new(staging.path().join("cache"))?;
+    let frozen = staging.path().join("frozen");
+    let committed = stage.commit(&test.repo, &stage.files_directory(), &frozen, &cache)?;
     test.refresh()?;
 
     assert_eq!(test.contents(&committed, "added.txt")?, "added contents");
@@ -166,7 +168,9 @@ fn add_after_remove_restores_the_file() -> RusticResult<()> {
     fs::write(&replacement, "replacement").unwrap();
     stage.add("file.txt", &replacement)?;
 
-    let committed = stage.commit(&test.repo)?;
+    let cache = Cache::new(staging.path().join("cache"))?;
+    let frozen = staging.path().join("frozen");
+    let committed = stage.commit(&test.repo, &stage.files_directory(), &frozen, &cache)?;
     test.refresh()?;
     assert_eq!(test.contents(&committed, "file.txt")?, "replacement");
     Ok(())
@@ -201,7 +205,9 @@ fn commit_adds_empty_directories() -> RusticResult<()> {
     stage.add_directory("emptyDir")?;
     stage.add_directory("dir/emptyDir")?;
 
-    let committed = stage.commit(&test.repo)?;
+    let cache = Cache::new(staging.path().join("cache"))?;
+    let frozen = staging.path().join("frozen");
+    let committed = stage.commit(&test.repo, &stage.files_directory(), &frozen, &cache)?;
     test.refresh()?;
 
     let root = test
@@ -277,7 +283,9 @@ fn commit_tags_snapshot_with_device_and_parents() -> RusticResult<()> {
     fs::write(&added, "added").unwrap();
     stage.add("added.txt", &added)?;
 
-    let committed = stage.commit(&test.repo)?;
+    let cache = Cache::new(staging.path().join("cache"))?;
+    let frozen = staging.path().join("frozen");
+    let committed = stage.commit(&test.repo, &stage.files_directory(), &frozen, &cache)?;
     test.refresh()?;
 
     let stored = test
@@ -301,7 +309,9 @@ fn new_selects_latest_snapshot_tagged_with_staging_id() -> RusticResult<()> {
     let added = staging.path().join("added.txt");
     fs::write(&added, "added").unwrap();
     stage.add("added.txt", &added)?;
-    let committed = stage.commit(&test.repo)?;
+    let cache = Cache::new(staging.path().join("cache"))?;
+    let frozen = staging.path().join("frozen");
+    let committed = stage.commit(&test.repo, &stage.files_directory(), &frozen, &cache)?;
     test.refresh()?;
 
     // A newer, untagged snapshot must not be picked over the tagged one.
@@ -331,7 +341,7 @@ fn new_falls_back_to_latest_snapshot_without_matching_tag() -> RusticResult<()> 
 }
 
 #[test]
-fn commit_with_frozen_prefers_frozen_files_and_fills_cache() -> RusticResult<()> {
+fn commit_prefers_frozen_files_and_fills_cache() -> RusticResult<()> {
     use restic_shared_fs::cache::Cache;
 
     let mut test = TestRepo::new()?;
@@ -354,12 +364,7 @@ fn commit_with_frozen_prefers_frozen_files_and_fills_cache() -> RusticResult<()>
     fs::rename(&live, frozen.join("file.txt")).unwrap();
     assert!(!live.exists());
 
-    let snapshot = stage.commit_with_frozen(
-        &test.repo,
-        &stage.files_directory(),
-        &frozen,
-        &cache,
-    )?;
+    let snapshot = stage.commit(&test.repo, &stage.files_directory(), &frozen, &cache)?;
     test.refresh()?;
 
     assert_eq!(test.contents(&snapshot, "file.txt")?, "modified contents");
@@ -403,12 +408,7 @@ fn unfreeze_splits_frozen_file_into_own_cache() -> RusticResult<()> {
     file.freeze(&stage, &frozen_dir)?;
 
     // Upload the frozen file, which also fills the cache.
-    let snapshot = stage.commit_with_frozen(
-        &test.repo,
-        &stage.files_directory(),
-        &frozen_dir,
-        &upload_cache,
-    )?;
+    let snapshot = stage.commit(&test.repo, &stage.files_directory(), &frozen_dir, &upload_cache)?;
     test.refresh()?;
 
     // Use a *fresh*, empty cache to prove unfreeze fills it from the frozen file.
