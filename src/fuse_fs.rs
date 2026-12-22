@@ -329,6 +329,9 @@ impl FilesystemMT for FuseFS {
         if matches!(self.file_policy, FilePolicy::Forbidden) {
             return Err(libc::ENOTSUP);
         }
+        if self.staging_area.is_deleted(path) {
+            return Err(libc::ENOENT);
+        }
         let node = self.node_from_path(path)?;
         let file = VFSFile::new(&self.repo, path, &node).map_err(|_| libc::ENOSYS)?;
         let fh = {
