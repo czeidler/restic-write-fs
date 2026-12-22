@@ -1,13 +1,14 @@
 use std::{
     collections::{BTreeMap, HashSet},
     ffi::OsStr,
+    vec,
 };
 
 use rustic_core::{
-    jiff::{Unit, Zoned},
-    repofile::{Metadata, Node, NodeType, SnapshotFile, SnapshotSummary, Tree},
-    shared_fs::save_trees,
     ErrorKind, IndexedTree, Open, Repository, RusticError, RusticResult, SnapshotOptions, TreeId,
+    jiff::{Unit, Zoned},
+    repofile::{Metadata, Node, NodeType, SnapshotFile, SnapshotId, SnapshotSummary, Tree},
+    shared_fs::save_trees,
 };
 
 /// Merges two snapshots, optionally relative to their common base snapshot.
@@ -20,6 +21,8 @@ use rustic_core::{
 /// include all three snapshots and must not change while the merge is running.
 /// Three-way merges construct new tree objects directly, reusing existing
 /// file blobs and unchanged subtrees.
+///
+/// TODO: remove?
 pub fn merge<S: IndexedTree>(
     repo: &Repository<S>,
     ours: SnapshotFile,
@@ -75,7 +78,7 @@ pub fn merge<S: IndexedTree>(
 pub fn merge_branches<S: Open + IndexedTree>(
     repo: &Repository<S>,
     main_device: &str,
-) -> RusticResult<TreeId> {
+) -> RusticResult<(TreeId, Vec<SnapshotFile>)> {
     let snapshots = repo.get_all_snapshots()?;
     let mut branches = branches(&snapshots);
 
@@ -91,11 +94,13 @@ pub fn merge_branches<S: Open + IndexedTree>(
         .head()
         .clone();
 
+    let mut parents = vec![];
     let mut head = main;
     for branch in branches.values() {
         head = merge_branch(repo, head, branch.head(), main_device)?;
+        parents.push(branch.head().clone());
     }
-    Ok(head.tree)
+    Ok((head.tree, parents))
 }
 
 /// A branch of snapshots, ordered by time.
@@ -106,9 +111,7 @@ struct Branch<'a> {
 impl<'a> Branch<'a> {
     /// The newest snapshot of the branch.
     fn head(&self) -> &'a SnapshotFile {
-        self.snapshots
-            .last()
-            .expect("branches are never empty")
+        self.snapshots.last().expect("branches are never empty")
     }
 }
 
@@ -197,15 +200,15 @@ fn save_merged<S: Open>(
     main_device: &str,
 ) -> RusticResult<SnapshotFile> {
     snapshot.id = Default::default();
-    snapshot.tags.add(format!("{DEVICE_TAG_PREFIX}{main_device}"));
+    snapshot
+        .tags
+        .add(format!("{DEVICE_TAG_PREFIX}{main_device}"));
     repo.save_snapshots(vec![snapshot.clone()])?;
     let saved = repo
         .get_matching_snapshots(|candidate| candidate.time == snapshot.time)?
         .into_iter()
         .find(|candidate| candidate.tree == snapshot.tree)
-        .ok_or_else(|| {
-            RusticError::new(ErrorKind::Internal, "Inserted snapshot not found.")
-        })?;
+        .ok_or_else(|| RusticError::new(ErrorKind::Internal, "Inserted snapshot not found."))?;
     Ok(saved)
 }
 
@@ -268,7 +271,7 @@ fn common_ancestor(
             group
                 .iter()
                 .rev()
-                .find(|candidate| their_parents.contains(&candidate.id.to_string()))
+                .find(|candidate| their_parents.contains(&candidate.id))
         });
     let from_theirs = device_id(theirs)
         .and_then(|device| by_device.get(device))
@@ -276,7 +279,7 @@ fn common_ancestor(
             group
                 .iter()
                 .rev()
-                .find(|candidate| our_parents.contains(&candidate.id.to_string()))
+                .find(|candidate| our_parents.contains(&candidate.id))
         });
 
     match (from_ours, from_theirs) {
@@ -299,15 +302,8 @@ fn device_id(snapshot: &SnapshotFile) -> Option<&str> {
 }
 
 /// Returns the ids listed in the `parents:` tags of a snapshot.
-fn parent_ids(snapshot: &SnapshotFile) -> HashSet<String> {
-    snapshot
-        .tags
-        .iter()
-        .filter_map(|tag| tag.strip_prefix(PARENTS_TAG_PREFIX))
-        .flat_map(|parents| parents.split('#'))
-        .filter(|parent| !parent.is_empty())
-        .map(ToString::to_string)
-        .collect()
+fn parent_ids(snapshot: &SnapshotFile) -> HashSet<SnapshotId> {
+    snapshot.parents.iter().map(|it| it.clone()).collect()
 }
 
 fn three_way_merge<S: IndexedTree>(

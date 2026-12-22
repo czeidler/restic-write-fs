@@ -4,12 +4,12 @@ use std::{
     str::FromStr,
 };
 
-use restic_shared_fs::{cache::Cache, SparseStage};
+use restic_shared_fs::{SparseStage, cache::Cache};
 use rustic_backend::BackendOptions;
 use rustic_core::{
-    repofile::{MasterKey, SnapshotFile},
     BackupOptions, ConfigOptions, Credentials, IndexedFullStatus, KeyOptions, LsOptions, PathList,
     Repository, RepositoryBackends, RepositoryOptions, RusticResult, SnapshotOptions,
+    repofile::{MasterKey, SnapshotFile},
 };
 use tempfile::TempDir;
 
@@ -108,7 +108,7 @@ fn commit_adds_modifies_and_deletes_files() -> RusticResult<()> {
     let base = test.snapshot()?;
 
     let staging = tempfile::tempdir().unwrap();
-    let stage = SparseStage::new(staging.path(), &test.repo)?;
+    let stage = SparseStage::new(staging.path(), &test.repo, "main")?;
 
     let added = staging.path().join("added.txt");
     fs::write(&added, "added contents").unwrap();
@@ -161,7 +161,7 @@ fn add_after_remove_restores_the_file() -> RusticResult<()> {
     test.snapshot()?;
 
     let staging = tempfile::tempdir().unwrap();
-    let stage = SparseStage::new(staging.path(), &test.repo)?;
+    let stage = SparseStage::new(staging.path(), &test.repo, "main")?;
 
     stage.remove("file.txt")?;
     let replacement = staging.path().join("replacement.txt");
@@ -183,7 +183,7 @@ fn rejects_absolute_and_parent_paths() -> RusticResult<()> {
     test.snapshot()?;
 
     let staging = tempfile::tempdir().unwrap();
-    let stage = SparseStage::new(staging.path(), &test.repo)?;
+    let stage = SparseStage::new(staging.path(), &test.repo, "main")?;
     let source = staging.path().join("source.txt");
     fs::write(&source, "x").unwrap();
 
@@ -200,7 +200,7 @@ fn commit_adds_empty_directories() -> RusticResult<()> {
     let base = test.snapshot()?;
 
     let staging = tempfile::tempdir().unwrap();
-    let stage = SparseStage::new(staging.path(), &test.repo)?;
+    let stage = SparseStage::new(staging.path(), &test.repo, "main")?;
 
     stage.add_directory("emptyDir")?;
     stage.add_directory("dir/emptyDir")?;
@@ -243,40 +243,13 @@ fn commit_adds_empty_directories() -> RusticResult<()> {
 }
 
 #[test]
-fn staging_id_is_persisted_in_manifest() -> RusticResult<()> {
-    let mut test = TestRepo::new()?;
-    test.write("file.txt", "original");
-    test.snapshot()?;
-
-    let staging = tempfile::tempdir().unwrap();
-    let stage = SparseStage::new(staging.path(), &test.repo)?;
-    let id = stage.id().to_string();
-    assert!(!id.is_empty());
-
-    let manifest = staging.path().join("manifest.json");
-    assert!(manifest.is_file());
-    let contents = fs::read_to_string(&manifest).unwrap();
-    assert!(contents.contains(&id));
-
-    // Reopening the staging directory reuses the stored id.
-    let reopened = SparseStage::new(staging.path(), &test.repo)?;
-    assert_eq!(reopened.id(), id);
-
-    // A different staging directory gets a different id.
-    let other = tempfile::tempdir().unwrap();
-    let other_stage = SparseStage::new(other.path(), &test.repo)?;
-    assert_ne!(other_stage.id(), id);
-    Ok(())
-}
-
-#[test]
 fn commit_tags_snapshot_with_device_and_parents() -> RusticResult<()> {
     let mut test = TestRepo::new()?;
     test.write("file.txt", "original");
     let base = test.snapshot()?;
 
     let staging = tempfile::tempdir().unwrap();
-    let stage = SparseStage::new(staging.path(), &test.repo)?;
+    let stage = SparseStage::new(staging.path(), &test.repo, "main")?;
     let id = stage.id().to_string();
 
     let added = staging.path().join("added.txt");
@@ -292,7 +265,7 @@ fn commit_tags_snapshot_with_device_and_parents() -> RusticResult<()> {
         .repo
         .get_snapshot_from_str(&committed.id.to_string(), |_| true)?;
     assert!(stored.tags.contains(&format!("device:{id}")));
-    assert!(stored.tags.contains(&format!("parents:{}", base.id)));
+    assert!(stored.parents.contains(&base.id));
     Ok(())
 }
 
@@ -303,7 +276,7 @@ fn new_selects_latest_snapshot_tagged_with_staging_id() -> RusticResult<()> {
     test.snapshot()?;
 
     let staging = tempfile::tempdir().unwrap();
-    let stage = SparseStage::new(staging.path(), &test.repo)?;
+    let stage = SparseStage::new(staging.path(), &test.repo, "main")?;
     let id = stage.id().to_string();
 
     let added = staging.path().join("added.txt");
@@ -319,7 +292,7 @@ fn new_selects_latest_snapshot_tagged_with_staging_id() -> RusticResult<()> {
     let newer = test.snapshot()?;
     assert!(newer.time >= committed.time);
 
-    let reopened = SparseStage::new(staging.path(), &test.repo)?;
+    let reopened = SparseStage::new(staging.path(), &test.repo, "main")?;
     assert_eq!(reopened.id(), id);
     assert_eq!(reopened.snapshot().id, committed.id);
     Ok(())
@@ -335,7 +308,7 @@ fn new_falls_back_to_latest_snapshot_without_matching_tag() -> RusticResult<()> 
     assert!(second.time >= first.time);
 
     let staging = tempfile::tempdir().unwrap();
-    let stage = SparseStage::new(staging.path(), &test.repo)?;
+    let stage = SparseStage::new(staging.path(), &test.repo, "main")?;
     assert_eq!(stage.snapshot().id, second.id);
     Ok(())
 }
@@ -349,7 +322,7 @@ fn commit_prefers_frozen_files_and_fills_cache() -> RusticResult<()> {
     let base = test.snapshot()?;
 
     let dir = tempfile::tempdir().unwrap();
-    let stage = SparseStage::new(dir.path().join("staging"), &test.repo)?;
+    let stage = SparseStage::new(dir.path().join("staging"), &test.repo, "main")?;
     let cache = Cache::new(dir.path().join("cache"))?;
     let frozen = dir.path().join("frozen");
 
@@ -391,7 +364,7 @@ fn unfreeze_splits_frozen_file_into_own_cache() -> RusticResult<()> {
     let base = test.snapshot()?;
 
     let dir = tempfile::tempdir().unwrap();
-    let stage = SparseStage::new(dir.path().join("staging"), &test.repo)?;
+    let stage = SparseStage::new(dir.path().join("staging"), &test.repo, "main")?;
     let frozen_dir = dir.path().join("frozen");
     fs::create_dir_all(&frozen_dir).unwrap();
     let upload_cache = Cache::new(dir.path().join("cache"))?;
@@ -408,7 +381,12 @@ fn unfreeze_splits_frozen_file_into_own_cache() -> RusticResult<()> {
     file.freeze(&stage, &frozen_dir)?;
 
     // Upload the frozen file, which also fills the cache.
-    let snapshot = stage.commit(&test.repo, &stage.files_directory(), &frozen_dir, &upload_cache)?;
+    let snapshot = stage.commit(
+        &test.repo,
+        &stage.files_directory(),
+        &frozen_dir,
+        &upload_cache,
+    )?;
     test.refresh()?;
 
     // Use a *fresh*, empty cache to prove unfreeze fills it from the frozen file.

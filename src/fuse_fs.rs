@@ -3,14 +3,16 @@ use std::os::unix::prelude::OsStrExt;
 use std::{
     collections::BTreeMap,
     ffi::{CString, OsStr},
+    fs,
     path::Path,
     sync::RwLock,
     time::{Duration, SystemTime},
 };
 
 use rustic_core::{
-    IndexedFullStatus, Repository, RusticResult,
-    repofile::{Node, NodeType},
+    ErrorKind, IndexedFullStatus, Repository, RusticError, RusticResult,
+    jiff::{Unit, Zoned},
+    repofile::{Node, NodeType, SnapshotSummary},
 };
 
 use fuse_mt::{
@@ -18,22 +20,31 @@ use fuse_mt::{
     ResultEmpty, ResultEntry, ResultOpen, ResultReaddir, ResultSlice, ResultWrite, ResultXattr,
     Xattr,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::{
     SparseStage,
     cache::Cache,
+    merge_branches,
     vfs::{FilePolicy, Vfs},
     vfs_file::VFSFile,
 };
 
 type IndexedRepo = Repository<IndexedFullStatus>;
 
+/// Metadata persisted in `{staging_directory}/manifest.json`.
+#[derive(Debug, Serialize, Deserialize)]
+struct Manifest {
+    /// Human readable identifier of the staging area.
+    id: String,
+}
+
 pub struct FuseFS {
     repo: IndexedRepo,
+    device_id: String,
     vfs: Vfs,
     cache: Cache,
     /// Staging area for modified files. Not yet used by the read-only paths.
-    #[allow(dead_code)]
     staging_area: SparseStage,
     open_files: RwLock<BTreeMap<u64, VFSFile>>,
     now: SystemTime,
@@ -41,6 +52,9 @@ pub struct FuseFS {
 }
 
 impl FuseFS {
+    /// The manifest file holding the staging area's metadata.
+    const MANIFEST: &'static str = "manifest.json";
+
     /// Creates a new file system.
     ///
     /// The cache is stored in `{base_dir}/cache` and the staging area in
@@ -57,11 +71,13 @@ impl FuseFS {
     ) -> RusticResult<Self> {
         let base_dir = base_dir.into();
         let cache = Cache::new(base_dir.join("cache"))?;
-        let staging_area = SparseStage::new(base_dir.join("staging"), &repo)?;
+        let device_id = Self::load_or_create_id(&base_dir)?;
+        let staging_area = SparseStage::new(base_dir.join("staging"), &repo, &device_id)?;
         let open_files = RwLock::new(BTreeMap::new());
 
         Ok(Self {
             repo,
+            device_id,
             vfs,
             cache,
             staging_area,
@@ -69,6 +85,50 @@ impl FuseFS {
             now: SystemTime::now(),
             file_policy,
         })
+    }
+
+    /// Reads the staging area's id from the manifest, creating it if needed.
+    fn load_or_create_id(staging_directory: &Path) -> RusticResult<String> {
+        let manifest_path = staging_directory.join(Self::MANIFEST);
+        if manifest_path.exists() {
+            let contents = fs::read_to_string(&manifest_path).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to read staging manifest `{manifest_path}`.",
+                    err,
+                )
+                .attach_context("path", manifest_path.display().to_string())
+            })?;
+            let manifest: Manifest = serde_json::from_str(&contents).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InvalidInput,
+                    "Failed to parse staging manifest `{manifest_path}`.",
+                    err,
+                )
+                .attach_context("path", manifest_path.display().to_string())
+            })?;
+            return Ok(manifest.id);
+        }
+
+        let manifest = Manifest {
+            id: human_ids::generate(None),
+        };
+        let contents = serde_json::to_string_pretty(&manifest).map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::Internal,
+                "Failed to serialize staging manifest.",
+                err,
+            )
+        })?;
+        fs::write(&manifest_path, contents).map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to write staging manifest `{manifest_path}`.",
+                err,
+            )
+            .attach_context("path", manifest_path.display().to_string())
+        })?;
+        Ok(manifest.id)
     }
 
     /// Writes all staged changes to the repository and stores a new snapshot.
@@ -121,6 +181,60 @@ impl FuseFS {
             )?;
         }
         Ok(snapshot)
+    }
+
+    pub fn sync(&self, snapshot: bool) -> RusticResult<rustic_core::repofile::SnapshotFile> {
+        if snapshot {
+            self.snapshot()?;
+        }
+        let (tree, parents) = merge_branches(&self.repo, &self.device_id)?;
+        if self.staging_area.snapshot.tree == tree {
+            return Ok(self.staging_area.snapshot.clone());
+        }
+
+        let mut snapshot = self.staging_area.snapshot.clone();
+        snapshot.id = Default::default();
+        snapshot.original = Some(snapshot.id);
+        snapshot.parent = Some(snapshot.id);
+        snapshot.parents = parents.into_iter().map(|it| it.id).collect();
+        snapshot.tree = tree;
+        snapshot.tags.add(format!("device:{}", self.device_id));
+        // Ensure the new snapshot sorts strictly after the base snapshot, so it
+        // is always newer than the snapshot it was derived from.
+        let now = Zoned::now();
+        let after_base = snapshot
+            .time
+            .checked_add(rustic_core::jiff::Span::new().milliseconds(1))
+            .unwrap_or_else(|_| snapshot.time.clone());
+        snapshot.time = now.max(after_base);
+        let mut summary = SnapshotSummary::default();
+        summary.backup_end = Zoned::now();
+        summary.backup_duration = summary
+            .backup_end
+            .since(&summary.backup_start)
+            .and_then(|span| span.total(Unit::Second))
+            .unwrap_or_default();
+        summary.total_duration = summary
+            .backup_end
+            .since(&snapshot.time)
+            .and_then(|span| span.total(Unit::Second))
+            .unwrap_or_default();
+        snapshot.summary = Some(summary);
+
+        self.repo.save_snapshots(vec![snapshot.clone()])?;
+        let insert_snapshot = self
+            .repo
+            .get_matching_snapshots(|s| s.time == snapshot.time)?
+            .first()
+            .ok_or(RusticError::new(
+                ErrorKind::Internal,
+                "Inserted snapshot not found",
+            ))?
+            .clone();
+
+        // TODO update snapshot
+        //self.staging_area.
+        Ok(insert_snapshot)
     }
 
     fn node_from_path(&self, path: &Path) -> Result<Node, i32> {

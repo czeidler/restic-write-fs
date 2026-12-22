@@ -8,11 +8,11 @@ use std::{
 use restic_shared_fs::{find_common_ancestor, merge, merge_branches};
 use rustic_backend::BackendOptions;
 use rustic_core::{
-    jiff::Zoned,
-    repofile::{MasterKey, SnapshotFile},
     BackupOptions, ConfigOptions, Credentials, IndexedFullStatus, KeyOptions, LocalDestination,
     LsOptions, PathList, Repository, RepositoryBackends, RepositoryOptions, RestoreOptions,
     RusticResult, SnapshotOptions,
+    jiff::Zoned,
+    repofile::{MasterKey, SnapshotFile, SnapshotId},
 };
 use tempfile::TempDir;
 
@@ -85,13 +85,16 @@ impl TestRepo {
         &mut self,
         time_offset: u64,
         tags: &[&str],
+        parents: Vec<SnapshotId>,
     ) -> RusticResult<SnapshotFile> {
         let mut options = SnapshotOptions::default()
             .time(Zoned::now() - Duration::from_hours(1) + Duration::from_secs(time_offset));
         for tag in tags {
             options = options.add_tags(tag)?;
         }
-        let snapshot = options.to_snapshot()?;
+        let mut snapshot = options.to_snapshot()?;
+        snapshot.parents = parents;
+
         let snapshot = self.repo.backup(
             &BackupOptions::default()
                 .parent_opts(rustic_core::ParentOptions::default().force(true))
@@ -283,15 +286,9 @@ fn finds_common_ancestor_across_devices() -> RusticResult<()> {
     let mut test = TestRepo::new()?;
     test.write("file.txt", "base");
 
-    let base = test.tagged_snapshot(0, &["device:alpha"])?;
-    let ours = test.tagged_snapshot(
-        10,
-        &["device:alpha", &format!("parents:{}", base.id)],
-    )?;
-    let theirs = test.tagged_snapshot(
-        20,
-        &["device:beta", &format!("parents:{}", base.id)],
-    )?;
+    let base = test.tagged_snapshot(0, &["device:alpha"], vec![])?;
+    let ours = test.tagged_snapshot(10, &["device:alpha"], vec![base.id])?;
+    let theirs = test.tagged_snapshot(20, &["device:beta"], vec![base.id])?;
 
     let ancestor = find_common_ancestor(&test.repo, &ours, &theirs)?;
     assert_eq!(ancestor.map(|snapshot| snapshot.id), Some(base.id));
@@ -303,19 +300,10 @@ fn common_ancestor_prefers_newest_matching_snapshot() -> RusticResult<()> {
     let mut test = TestRepo::new()?;
     test.write("file.txt", "base");
 
-    let first = test.tagged_snapshot(0, &["device:alpha"])?;
-    let second = test.tagged_snapshot(
-        10,
-        &["device:alpha", &format!("parents:{}", first.id)],
-    )?;
+    let first = test.tagged_snapshot(0, &["device:alpha"], vec![])?;
+    let second = test.tagged_snapshot(10, &["device:alpha"], vec![first.id])?;
     // `theirs` lists both alpha snapshots as parents; the newest one wins.
-    let theirs = test.tagged_snapshot(
-        20,
-        &[
-            "device:beta",
-            &format!("parents:{}#{}", first.id, second.id),
-        ],
-    )?;
+    let theirs = test.tagged_snapshot(20, &["device:beta"], vec![first.id, second.id])?;
 
     let ancestor = find_common_ancestor(&test.repo, &second, &theirs)?;
     assert_eq!(ancestor.map(|snapshot| snapshot.id), Some(second.id));
@@ -327,8 +315,8 @@ fn common_ancestor_is_none_without_shared_parent() -> RusticResult<()> {
     let mut test = TestRepo::new()?;
     test.write("file.txt", "base");
 
-    let ours = test.tagged_snapshot(0, &["device:alpha"])?;
-    let theirs = test.tagged_snapshot(10, &["device:beta"])?;
+    let ours = test.tagged_snapshot(0, &["device:alpha"], vec![])?;
+    let theirs = test.tagged_snapshot(10, &["device:beta"], vec![])?;
 
     assert!(find_common_ancestor(&test.repo, &ours, &theirs)?.is_none());
     Ok(())
@@ -338,23 +326,17 @@ fn common_ancestor_is_none_without_shared_parent() -> RusticResult<()> {
 fn merge_branches_three_way_merges_other_branches() -> RusticResult<()> {
     let mut test = TestRepo::new()?;
     test.write("shared.txt", "base");
-    let base = test.tagged_snapshot(0, &["device:main"])?;
+    let base = test.tagged_snapshot(0, &["device:main"], vec![])?;
 
     test.write("shared.txt", "main change");
     test.write("main.txt", "main");
-    let main = test.tagged_snapshot(
-        10,
-        &["device:main", &format!("parents:{}", base.id)],
-    )?;
+    let main = test.tagged_snapshot(10, &["device:main"], vec![base.id])?;
 
     test.write("shared.txt", "other change");
     test.write("other.txt", "other");
-    let other = test.tagged_snapshot(
-        20,
-        &["device:other", &format!("parents:{}", base.id)],
-    )?;
+    let other = test.tagged_snapshot(20, &["device:other"], vec![base.id])?;
 
-    let tree = merge_branches(&test.repo, "main")?;
+    let (tree, _) = merge_branches(&test.repo, "main")?;
     test.refresh()?;
 
     let merged = test.main_head(tree);
@@ -372,15 +354,12 @@ fn merge_branches_three_way_merges_other_branches() -> RusticResult<()> {
 fn merge_branches_fast_forwards_when_main_is_ancestor() -> RusticResult<()> {
     let mut test = TestRepo::new()?;
     test.write("file.txt", "base");
-    let base = test.tagged_snapshot(0, &["device:main"])?;
+    let base = test.tagged_snapshot(0, &["device:main"], vec![])?;
 
     test.write("file.txt", "other");
-    let other = test.tagged_snapshot(
-        10,
-        &["device:other", &format!("parents:{}", base.id)],
-    )?;
+    let other = test.tagged_snapshot(10, &["device:other"], vec![base.id])?;
 
-    let tree = merge_branches(&test.repo, "main")?;
+    let (tree, _) = merge_branches(&test.repo, "main")?;
     test.refresh()?;
     assert_eq!(tree, other.tree);
 
@@ -393,15 +372,12 @@ fn merge_branches_fast_forwards_when_main_is_ancestor() -> RusticResult<()> {
 fn merge_branches_skips_branches_already_contained() -> RusticResult<()> {
     let mut test = TestRepo::new()?;
     test.write("file.txt", "base");
-    let base = test.tagged_snapshot(0, &["device:other"])?;
+    let base = test.tagged_snapshot(0, &["device:other"], vec![])?;
 
     test.write("file.txt", "main");
-    let main = test.tagged_snapshot(
-        10,
-        &["device:main", &format!("parents:{}", base.id)],
-    )?;
+    let main = test.tagged_snapshot(10, &["device:main"], vec![base.id])?;
 
-    let tree = merge_branches(&test.repo, "main")?;
+    let (tree, _) = merge_branches(&test.repo, "main")?;
     assert_eq!(tree, main.tree);
     Ok(())
 }
@@ -410,12 +386,12 @@ fn merge_branches_skips_branches_already_contained() -> RusticResult<()> {
 fn merge_branches_two_way_merges_without_common_ancestor() -> RusticResult<()> {
     let mut test = TestRepo::new()?;
     test.write("main.txt", "main");
-    test.tagged_snapshot(0, &["device:main"])?;
+    test.tagged_snapshot(0, &["device:main"], vec![])?;
 
     test.write("other.txt", "other");
-    test.tagged_snapshot(10, &["device:other"])?;
+    test.tagged_snapshot(10, &["device:other"], vec![])?;
 
-    let tree = merge_branches(&test.repo, "main")?;
+    let (tree, _) = merge_branches(&test.repo, "main")?;
     test.refresh()?;
 
     let merged = test.main_head(tree);
@@ -429,12 +405,12 @@ fn merge_branches_two_way_merges_without_common_ancestor() -> RusticResult<()> {
 fn merge_branches_merges_untagged_snapshots_as_virtual_branch() -> RusticResult<()> {
     let mut test = TestRepo::new()?;
     test.write("main.txt", "main");
-    test.tagged_snapshot(0, &["device:main"])?;
+    test.tagged_snapshot(0, &["device:main"], vec![])?;
 
     test.write("untagged.txt", "untagged");
     test.snapshot(10)?;
 
-    let tree = merge_branches(&test.repo, "main")?;
+    let (tree, _) = merge_branches(&test.repo, "main")?;
     test.refresh()?;
 
     let merged = test.main_head(tree);
@@ -447,7 +423,7 @@ fn merge_branches_merges_untagged_snapshots_as_virtual_branch() -> RusticResult<
 fn merge_branches_fails_for_unknown_device() -> RusticResult<()> {
     let mut test = TestRepo::new()?;
     test.write("file.txt", "base");
-    test.tagged_snapshot(0, &["device:main"])?;
+    test.tagged_snapshot(0, &["device:main"], vec![])?;
 
     assert!(merge_branches(&test.repo, "missing").is_err());
     Ok(())

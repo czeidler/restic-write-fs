@@ -5,15 +5,13 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+use crate::tree_editor::TreeEditor;
 use rustic_core::{
     DataId, ErrorKind, IndexedFull, IndexedTree, LsOptions, Open, Repository, RusticError,
     RusticResult,
     jiff::{Timestamp, Unit, Zoned},
     repofile::{Metadata, Node, NodeType, SnapshotFile, SnapshotSummary},
 };
-use serde::{Deserialize, Serialize};
-
-use crate::tree_editor::TreeEditor;
 
 /// Allows to edit a snapshot without checking out the whole root tree.
 ///
@@ -38,7 +36,7 @@ pub struct SparseStage {
     staging_directory: PathBuf,
 
     /// The restic snapshot this staging is based on.
-    snapshot: SnapshotFile,
+    pub snapshot: SnapshotFile,
 }
 
 impl SparseStage {
@@ -48,14 +46,7 @@ impl SparseStage {
     /// The subdirectory holding deleted files and directories.
     const DELETED: &'static str = "deleted";
 
-    /// The manifest file holding the staging area's metadata.
-    const MANIFEST: &'static str = "manifest.json";
-
     /// Creates a new staging area based on the latest snapshot in `repo`.
-    ///
-    /// The staging directory is created if it does not exist yet. The staging
-    /// area's id is read from `{staging_directory}/manifest.json`; if the
-    /// manifest does not exist yet, a new id is generated and stored.
     ///
     /// The base snapshot is the latest snapshot tagged with `device:{id}`.
     /// If no such snapshot exists, the latest snapshot in the repository is
@@ -69,12 +60,12 @@ impl SparseStage {
     /// # Errors
     ///
     /// * If the staging directory could not be created.
-    /// * If the manifest could not be read or written.
     /// * If the snapshots could not be read from the repository.
     /// * If the repository contains no snapshot.
     pub fn new<S: Open>(
         staging_directory: impl Into<PathBuf>,
         repo: &Repository<S>,
+        id: &str,
     ) -> RusticResult<Self> {
         let staging_directory = staging_directory.into();
         for subdirectory in [Self::FILES, Self::DELETED] {
@@ -88,10 +79,9 @@ impl SparseStage {
                 .attach_context("path", path.display().to_string())
             })?;
         }
-        let id = Self::load_or_create_id(&staging_directory)?;
         let snapshot = Self::base_snapshot(repo, &id)?;
         Ok(Self {
-            id,
+            id: id.to_string(),
             staging_directory,
             snapshot,
         })
@@ -121,50 +111,6 @@ impl SparseStage {
             )
             .attach_context("staging_id", id.to_string())
         })
-    }
-
-    /// Reads the staging area's id from the manifest, creating it if needed.
-    fn load_or_create_id(staging_directory: &Path) -> RusticResult<String> {
-        let manifest_path = staging_directory.join(Self::MANIFEST);
-        if manifest_path.exists() {
-            let contents = fs::read_to_string(&manifest_path).map_err(|err| {
-                RusticError::with_source(
-                    ErrorKind::InputOutput,
-                    "Failed to read staging manifest `{manifest_path}`.",
-                    err,
-                )
-                .attach_context("path", manifest_path.display().to_string())
-            })?;
-            let manifest: Manifest = serde_json::from_str(&contents).map_err(|err| {
-                RusticError::with_source(
-                    ErrorKind::InvalidInput,
-                    "Failed to parse staging manifest `{manifest_path}`.",
-                    err,
-                )
-                .attach_context("path", manifest_path.display().to_string())
-            })?;
-            return Ok(manifest.id);
-        }
-
-        let manifest = Manifest {
-            id: human_ids::generate(None),
-        };
-        let contents = serde_json::to_string_pretty(&manifest).map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::Internal,
-                "Failed to serialize staging manifest.",
-                err,
-            )
-        })?;
-        fs::write(&manifest_path, contents).map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::InputOutput,
-                "Failed to write staging manifest `{manifest_path}`.",
-                err,
-            )
-            .attach_context("path", manifest_path.display().to_string())
-        })?;
-        Ok(manifest.id)
     }
 
     /// The human readable identifier of this staging area.
@@ -500,9 +446,9 @@ impl SparseStage {
         snapshot.id = Default::default();
         snapshot.original = Some(self.snapshot.id);
         snapshot.parent = Some(self.snapshot.id);
+        snapshot.parents = vec![self.snapshot.id];
         snapshot.tree = _tree_id;
         snapshot.tags.add(format!("device:{}", self.id));
-        snapshot.tags.add(format!("parents:{}", self.snapshot.id));
         // Ensure the new snapshot sorts strictly after the base snapshot, so it
         // is always newer than the snapshot it was derived from.
         let now = Zoned::now();
@@ -710,11 +656,4 @@ fn collect_paths(directory: &Path) -> RusticResult<BTreeSet<PathBuf>> {
         }
     }
     Ok(paths)
-}
-
-/// Metadata persisted in `{staging_directory}/manifest.json`.
-#[derive(Debug, Serialize, Deserialize)]
-struct Manifest {
-    /// Human readable identifier of the staging area.
-    id: String,
 }
