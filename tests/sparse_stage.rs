@@ -329,3 +329,95 @@ fn new_falls_back_to_latest_snapshot_without_matching_tag() -> RusticResult<()> 
     assert_eq!(stage.snapshot().id, second.id);
     Ok(())
 }
+
+#[test]
+fn commit_with_frozen_prefers_frozen_files_and_fills_cache() -> RusticResult<()> {
+    use restic_shared_fs::cache::Cache;
+
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    let base = test.snapshot()?;
+
+    let dir = tempfile::tempdir().unwrap();
+    let stage = SparseStage::new(dir.path().join("staging"), &test.repo)?;
+    let cache = Cache::new(dir.path().join("cache"))?;
+    let frozen = dir.path().join("frozen");
+
+    // Stage a modified file.
+    let source = dir.path().join("new.txt");
+    fs::write(&source, "modified contents").unwrap();
+    stage.add("file.txt", &source)?;
+    let live = stage.files_directory().join("file.txt");
+
+    // Freeze it: move it out of the live directory.
+    fs::create_dir_all(&frozen).unwrap();
+    fs::rename(&live, frozen.join("file.txt")).unwrap();
+    assert!(!live.exists());
+
+    let snapshot = stage.commit_with_frozen(
+        &test.repo,
+        &stage.files_directory(),
+        &frozen,
+        &cache,
+    )?;
+    test.refresh()?;
+
+    assert_eq!(test.contents(&snapshot, "file.txt")?, "modified contents");
+    assert_ne!(snapshot.tree, base.tree);
+
+    // The just-uploaded content is now served from the cache.
+    let node = test.node(&snapshot, "file.txt").unwrap();
+    let content = node.content.expect("file content");
+    for id in content {
+        assert!(
+            cache.read_blob(&id)?.is_some(),
+            "uploaded blob {id} missing from cache"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn unfreeze_splits_frozen_file_into_own_cache() -> RusticResult<()> {
+    use restic_shared_fs::{cache::Cache, vfs_file::VFSFile};
+
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    let base = test.snapshot()?;
+
+    let dir = tempfile::tempdir().unwrap();
+    let stage = SparseStage::new(dir.path().join("staging"), &test.repo)?;
+    let frozen_dir = dir.path().join("frozen");
+    fs::create_dir_all(&frozen_dir).unwrap();
+    let upload_cache = Cache::new(dir.path().join("cache"))?;
+
+    // Stage, write and freeze a file, mimicking an upload in progress.
+    let content = "freshly uploaded contents";
+    let source = dir.path().join("source.txt");
+    fs::write(&source, content).unwrap();
+    stage.add("file.txt", &source)?;
+
+    let node = test.node(&base, "file.txt").expect("base node");
+    let file = VFSFile::new(&test.repo, "file.txt", &node)?;
+    file.write_file_at(&test.repo, &upload_cache, &stage, 0, content.as_bytes())?;
+    file.freeze(&stage, &frozen_dir)?;
+
+    // Upload the frozen file, which also fills the cache.
+    let snapshot = stage.commit_with_frozen(
+        &test.repo,
+        &stage.files_directory(),
+        &frozen_dir,
+        &upload_cache,
+    )?;
+    test.refresh()?;
+
+    // Use a *fresh*, empty cache to prove unfreeze fills it from the frozen file.
+    let cache = Cache::new(dir.path().join("cache2"))?;
+    let committed = test.node(&snapshot, "file.txt").expect("committed node");
+    file.unfreeze(&test.repo, &cache, &stage, &frozen_dir, Some(&committed))?;
+
+    assert!(!frozen_dir.join("file.txt").exists());
+    let data = file.read_file_at(&test.repo, &cache, 0, content.len())?;
+    assert_eq!(&data[..], content.as_bytes());
+    Ok(())
+}

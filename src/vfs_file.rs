@@ -1,7 +1,7 @@
 use std::{
-    fs::File,
+    fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::RwLock,
 };
 
@@ -14,6 +14,8 @@ use rustic_core::{
 use crate::{SparseStage, cache::Cache};
 
 pub struct VFSFile {
+    /// Path of the file within the snapshot.
+    path: PathBuf,
     /// Starts as a ReadFile and gets lazyly upgrade to a WriteableFile on the first write
     file: RwLock<VFSOpenFile>,
 }
@@ -23,6 +25,11 @@ enum VFSOpenFile {
     ReadFile(CachedOpenFile),
     /// A writeable file in the staging area
     WriteFile(File),
+    /// An immutable copy of a file which is being uploaded to the repository.
+    ///
+    /// Writes to a frozen file copy the file back into the live staging area
+    /// first (copy-on-write), so the in-flight upload keeps a consistent copy.
+    Frozen(File),
 }
 
 impl VFSFile {
@@ -31,27 +38,36 @@ impl VFSFile {
     /// # Arguments
     ///
     /// * `repo` - The repository to read uncached blobs from
+    /// * `path` - The path of the file within the snapshot
     /// * `node` - The node describing the file
     ///
     /// # Errors
     ///
     /// * If the index for the needed data blobs cannot be read.
-    pub fn new<S: IndexedFull>(repo: &Repository<S>, node: &Node) -> RusticResult<Self> {
+    pub fn new<S: IndexedFull>(
+        repo: &Repository<S>,
+        path: impl Into<PathBuf>,
+        node: &Node,
+    ) -> RusticResult<Self> {
         let open_file = CachedOpenFile::from_node(repo, node)?;
         Ok(Self {
+            path: path.into(),
             file: RwLock::new(VFSOpenFile::ReadFile(open_file)),
         })
     }
 
-    /// Reads either from WriteFile (staging area) of ReadFile (cache or restic)
+    /// The path of the file within the snapshot.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Reads either from WriteFile/Frozen (staging area) or ReadFile (cache or restic)
     ///
     /// # Arguments
     ///
     /// * `repo` - The repository to read uncached blobs from
     /// * `cache` - The cache to read blobs from
-    /// * `staging_area` - The staging area holding modified files. The staged
-    ///   file is already held by the `WriteFile` variant, so this is currently
-    ///   unused.
     /// * `offset` - The offset to read from
     /// * `length` - The number of bytes to read
     ///
@@ -67,7 +83,7 @@ impl VFSFile {
     ) -> RusticResult<Bytes> {
         let mut file = self.file.write().unwrap();
         match &mut *file {
-            VFSOpenFile::WriteFile(file) => {
+            VFSOpenFile::WriteFile(file) | VFSOpenFile::Frozen(file) => {
                 file.seek(SeekFrom::Start(offset as u64)).map_err(|err| {
                     RusticError::with_source(
                         ErrorKind::InputOutput,
@@ -105,12 +121,14 @@ impl VFSFile {
     /// retrieved into the cache and copied into the staging area, then the
     /// write is applied to the staged file.
     ///
+    /// Writing to a frozen file copies the frozen copy back into the live
+    /// staging area first, so an in-flight upload keeps its copy unchanged.
+    ///
     /// # Arguments
     ///
     /// * `repo` - The repository to read uncached blobs from
     /// * `cache` - The cache to read blobs from
     /// * `staging_area` - The staging area holding modified files
-    /// * `path` - The path of the file within the snapshot
     /// * `offset` - The offset to write at
     /// * `data` - The data to write
     ///
@@ -127,14 +145,41 @@ impl VFSFile {
         repo: &Repository<S>,
         cache: &Cache,
         staging_area: &SparseStage,
-        path: &Path,
         offset: usize,
         data: &[u8],
     ) -> RusticResult<usize> {
         let mut file = self.file.write().unwrap();
-        if let VFSOpenFile::ReadFile(open_file) = &*file {
-            let staged = Self::stage_file(repo, cache, staging_area, path, open_file)?;
-            *file = VFSOpenFile::WriteFile(staged);
+        match &*file {
+            VFSOpenFile::ReadFile(open_file) => {
+                let staged = Self::stage_file(repo, cache, staging_area, &self.path, open_file)?;
+                *file = VFSOpenFile::WriteFile(staged);
+            }
+            VFSOpenFile::Frozen(frozen) => {
+                let mut staged = staging_area.open_file(&self.path)?;
+                let mut frozen = frozen.try_clone().map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to clone frozen file handle.",
+                        err,
+                    )
+                })?;
+                frozen.seek(SeekFrom::Start(0)).map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to seek in frozen file.",
+                        err,
+                    )
+                })?;
+                std::io::copy(&mut frozen, &mut staged).map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to copy frozen file into staging area.",
+                        err,
+                    )
+                })?;
+                *file = VFSOpenFile::WriteFile(staged);
+            }
+            VFSOpenFile::WriteFile(_) => {}
         }
         let VFSOpenFile::WriteFile(file) = &mut *file else {
             unreachable!("file was upgraded to a WriteFile");
@@ -146,6 +191,150 @@ impl VFSFile {
             RusticError::with_source(ErrorKind::InputOutput, "Failed to write staged file.", err)
         })?;
         Ok(data.len())
+    }
+
+    /// Freezes the file for an upload to the repository.
+    ///
+    /// A [`VFSOpenFile::WriteFile`] is moved to `frozen_directory/<path>` and
+    /// replaced by a [`VFSOpenFile::Frozen`] handle. Subsequent writes copy the
+    /// frozen file back into the live staging area, so the upload keeps reading
+    /// a consistent copy.
+    ///
+    /// # Arguments
+    ///
+    /// * `staging_area` - The staging area the live file is moved from
+    /// * `frozen_directory` - The directory the staged file is moved to
+    ///
+    /// # Errors
+    ///
+    /// * If the staged file could not be moved.
+    pub fn freeze(&self, staging_area: &SparseStage, frozen_directory: &Path) -> RusticResult<()> {
+        if !matches!(&*self.file.read().unwrap(), VFSOpenFile::WriteFile(_)) {
+            return Ok(());
+        }
+        let live = staging_area.staged_path(&self.path)?;
+        let frozen = frozen_directory.join(&self.path);
+        if let Some(parent) = frozen.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to create frozen directory `{parent}`.",
+                    err,
+                )
+                .attach_context("path", parent.display().to_string())
+            })?;
+        }
+        // Move the live file out of the way so new writes go to a fresh file.
+        fs::rename(&live, &frozen).map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to move staged file `{live}` to `{frozen}`.",
+                err,
+            )
+            .attach_context("live", live.display().to_string())
+            .attach_context("frozen", frozen.display().to_string())
+        })?;
+        let handle = File::open(&frozen).map_err(|err| {
+            RusticError::with_source(ErrorKind::InputOutput, "Failed to open frozen file.", err)
+                .attach_context("frozen", frozen.display().to_string())
+        })?;
+        *self.file.write().unwrap() = VFSOpenFile::Frozen(handle);
+        Ok(())
+    }
+
+    /// Whether the file is currently frozen for an upload.
+    #[must_use]
+    pub fn is_frozen(&self) -> bool {
+        matches!(&*self.file.read().unwrap(), VFSOpenFile::Frozen(_))
+    }
+
+    /// Resolves a frozen file after its upload.
+    ///
+    /// If no write happened during the upload, the frozen copy is removed and
+    /// the handle falls back to a read-only file whose content is now served
+    /// from the cache. Otherwise the copy-on-write file in the live staging
+    /// area is kept.
+    ///
+    /// # Arguments
+    ///
+    /// * `repo` - The repository to chunk the frozen file with
+    /// * `cache` - The cache to store the split blobs into
+    /// * `staging_area` - The staging area holding the live file
+    /// * `frozen_directory` - The directory the staged file was moved to
+    ///
+    /// # Errors
+    ///
+    /// * If the frozen file could not be read.
+    pub fn unfreeze<S: IndexedFull>(
+        &self,
+        repo: &Repository<S>,
+        cache: &Cache,
+        staging_area: &SparseStage,
+        frozen_directory: &Path,
+        node: Option<&Node>,
+    ) -> RusticResult<()> {
+        let mut file = self.file.write().unwrap();
+        if !matches!(&*file, VFSOpenFile::Frozen(_)) {
+            return Ok(());
+        }
+        let live = staging_area.staged_path(&self.path)?;
+        let frozen = frozen_directory.join(&self.path);
+        if live.exists() {
+            // A write arrived during the upload; keep the live staged file.
+            let handle = File::options()
+                .read(true)
+                .write(true)
+                .open(&live)
+                .map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to open staged file.",
+                        err,
+                    )
+                    .attach_context("path", live.display().to_string())
+                })?;
+            *file = VFSOpenFile::WriteFile(handle);
+        } else if let Some(node) = node {
+            // The upload succeeded. Store the frozen copy into our own cache,
+            // keyed by the blob ids of the uploaded node, so the content stays
+            // available even if restic's own cache is cleared.
+            let handle = File::open(&frozen).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to open frozen file `{frozen}`.",
+                    err,
+                )
+                .attach_context("frozen", frozen.display().to_string())
+            })?;
+            let open_file = CachedOpenFile::from_node(repo, node)?;
+            let mut handle = handle;
+            open_file.store_in_cache(&mut handle, cache)?;
+            *file = VFSOpenFile::ReadFile(open_file);
+            fs::remove_file(&frozen).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to remove frozen file `{frozen}`.",
+                    err,
+                )
+                .attach_context("frozen", frozen.display().to_string())
+            })?;
+        } else {
+            // No frozen content known; move it back into the live staging area.
+            let handle = File::options()
+                .read(true)
+                .write(true)
+                .open(&frozen)
+                .map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to open frozen file.",
+                        err,
+                    )
+                    .attach_context("frozen", frozen.display().to_string())
+                })?;
+            *file = VFSOpenFile::Frozen(handle);
+        }
+        Ok(())
     }
 
     /// Copies the contents of `open_file` into the staging area.
@@ -255,6 +444,44 @@ impl CachedOpenFile {
             content,
             startpoints,
         })
+    }
+
+    /// Stores the contents of `file` into `cache`, splitting it into the blobs
+    /// described by the node's content.
+    ///
+    /// The blob lengths are known from the content ids, so no re-chunking is
+    /// needed: the file is read in the exact sizes of the original blobs.
+    ///
+    /// # Errors
+    ///
+    /// * If the file could not be read.
+    /// * If a blob could not be written to the cache.
+    pub fn store_in_cache(
+        &self,
+        file: &mut File,
+        cache: &Cache,
+    ) -> RusticResult<()> {
+        let mut buffer = Vec::new();
+        file.seek(SeekFrom::Start(0)).map_err(|err| {
+            RusticError::with_source(ErrorKind::InputOutput, "Failed to seek in file.", err)
+        })?;
+        file.read_to_end(&mut buffer).map_err(|err| {
+            RusticError::with_source(ErrorKind::InputOutput, "Failed to read file.", err)
+        })?;
+
+        let mut start = 0;
+        for (index, id) in self.content.iter().enumerate() {
+            let end = match self.startpoints.0.get(index + 1) {
+                Some(next) => (*next).min(buffer.len()),
+                None => buffer.len(),
+            };
+            if start >= buffer.len() {
+                break;
+            }
+            cache.write_blob(id, &buffer[start..end])?;
+            start = end;
+        }
+        Ok(())
     }
 
     /// Read the `OpenFile` at the given `offset` from the `repo`.

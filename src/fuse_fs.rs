@@ -71,6 +71,58 @@ impl FuseFS {
         })
     }
 
+    /// Writes all staged changes to the repository and stores a new snapshot.
+    ///
+    /// All currently open, staged files are frozen first, so writes which
+    /// arrive while the upload is running copy the frozen file back into the
+    /// staging area and are picked up by the next snapshot. Uploaded chunks are
+    /// stored into the cache, so the just-uploaded files can be read without
+    /// downloading them again.
+    ///
+    /// # Errors
+    ///
+    /// * If a file could not be frozen or unfrozen.
+    /// * If the snapshot could not be created.
+    pub fn snapshot(&self) -> RusticResult<rustic_core::repofile::SnapshotFile> {
+        let frozen_directory = self.staging_area.staging_directory().join("frozen");
+
+        // Freeze open staged files and remember which paths were frozen.
+        {
+            let open_files = self.open_files.read().unwrap();
+            for file in open_files.values() {
+                file.freeze(&self.staging_area, &frozen_directory)?;
+            }
+        }
+
+        let snapshot = self.staging_area.commit_with_frozen(
+            &self.repo,
+            &self.staging_area.files_directory(),
+            &frozen_directory,
+            &self.cache,
+        )?;
+
+        // Unfreeze the handles. Files without concurrent writes fall back to the
+        // freshly committed content, served from the cache.
+        let open_files = self.open_files.read().unwrap();
+        for file in open_files.values() {
+            if !file.is_frozen() {
+                continue;
+            }
+            let node = self
+                .repo
+                .node_from_snapshot_and_path(&snapshot, &file.path().to_string_lossy())
+                .ok();
+            file.unfreeze(
+                &self.repo,
+                &self.cache,
+                &self.staging_area,
+                &frozen_directory,
+                node.as_ref(),
+            )?;
+        }
+        Ok(snapshot)
+    }
+
     fn node_from_path(&self, path: &Path) -> Result<Node, i32> {
         self.vfs
             .node_from_path(&self.repo, path)
@@ -164,7 +216,7 @@ impl FilesystemMT for FuseFS {
             return Err(libc::ENOTSUP);
         }
         let node = self.node_from_path(path)?;
-        let file = VFSFile::new(&self.repo, &node).map_err(|_| libc::ENOSYS)?;
+        let file = VFSFile::new(&self.repo, path, &node).map_err(|_| libc::ENOSYS)?;
         let fh = {
             let mut open_files = self.open_files.write().unwrap();
             let fh = open_files.last_key_value().map_or(0, |(fh, _)| *fh + 1);
@@ -209,7 +261,7 @@ impl FilesystemMT for FuseFS {
     fn write(
         &self,
         _req: RequestInfo,
-        path: &Path,
+        _path: &Path,
         fh: u64,
         offset: u64,
         data: Vec<u8>,
@@ -224,14 +276,7 @@ impl FilesystemMT for FuseFS {
             return Err(libc::EBADF);
         };
         let written = file
-            .write_file_at(
-                &self.repo,
-                &self.cache,
-                &self.staging_area,
-                path,
-                offset,
-                &data,
-            )
+            .write_file_at(&self.repo, &self.cache, &self.staging_area, offset, &data)
             .map_err(|_| libc::EIO)?;
         u32::try_from(written).map_err(|_| libc::EIO)
     }
