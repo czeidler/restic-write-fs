@@ -7,8 +7,7 @@ use std::{
 
 use crate::tree_editor::TreeEditor;
 use rustic_core::{
-    DataId, ErrorKind, IndexedFull, IndexedTree, LsOptions, Open, Repository, RusticError,
-    RusticResult,
+    DataId, ErrorKind, IndexedTree, Open, Repository, RusticError, RusticResult,
     jiff::{Timestamp, Unit, Zoned},
     repofile::{Metadata, Node, NodeType, SnapshotFile, SnapshotSummary},
 };
@@ -34,9 +33,6 @@ pub struct SparseStage {
     /// `{staging_directory}/deleted` contains the deleted files and
     /// directories, again preserving their paths.
     staging_directory: PathBuf,
-
-    /// The restic snapshot this staging is based on.
-    pub snapshot: SnapshotFile,
 }
 
 impl SparseStage {
@@ -62,11 +58,7 @@ impl SparseStage {
     /// * If the staging directory could not be created.
     /// * If the snapshots could not be read from the repository.
     /// * If the repository contains no snapshot.
-    pub fn new<S: Open>(
-        staging_directory: impl Into<PathBuf>,
-        repo: &Repository<S>,
-        id: &str,
-    ) -> RusticResult<Self> {
+    pub fn new(staging_directory: impl Into<PathBuf>, id: &str) -> RusticResult<Self> {
         let staging_directory = staging_directory.into();
         for subdirectory in [Self::FILES, Self::DELETED] {
             let path = staging_directory.join(subdirectory);
@@ -79,37 +71,10 @@ impl SparseStage {
                 .attach_context("path", path.display().to_string())
             })?;
         }
-        let snapshot = Self::base_snapshot(repo, &id)?;
+
         Ok(Self {
             id: id.to_string(),
             staging_directory,
-            snapshot,
-        })
-    }
-
-    /// Selects the base snapshot for the staging area with the given id.
-    ///
-    /// The latest snapshot tagged with `device:{id}` is preferred. If there is
-    /// none, the latest snapshot in the repository is used.
-    fn base_snapshot<S: Open>(repo: &Repository<S>, id: &str) -> RusticResult<SnapshotFile> {
-        let tag = format!("device:{id}");
-        let tagged = repo.get_matching_snapshots(|snapshot| snapshot.tags.contains(&tag))?;
-        let latest = tagged
-            .into_iter()
-            .max_by_key(|snapshot| snapshot.time.clone());
-        let latest = match latest {
-            Some(snapshot) => Some(snapshot),
-            None => repo
-                .get_all_snapshots()?
-                .into_iter()
-                .max_by_key(|snapshot| snapshot.time.clone()),
-        };
-        latest.ok_or_else(|| {
-            RusticError::new(
-                ErrorKind::InvalidInput,
-                "Repository contains no snapshot to base the staging area on.",
-            )
-            .attach_context("staging_id", id.to_string())
         })
     }
 
@@ -117,12 +82,6 @@ impl SparseStage {
     #[must_use]
     pub fn id(&self) -> &str {
         &self.id
-    }
-
-    /// The snapshot this staging area is based on.
-    #[must_use]
-    pub const fn snapshot(&self) -> &SnapshotFile {
-        &self.snapshot
     }
 
     /// The directory holding added and modified files.
@@ -361,9 +320,10 @@ impl SparseStage {
         files_directory: &Path,
         frozen_directory: &Path,
         cache: &crate::cache::Cache,
+        parent: &SnapshotFile,
     ) -> RusticResult<SnapshotFile> {
         let mut summary = SnapshotSummary::default();
-        let mut editor = TreeEditor::new(repo, self.snapshot.tree)?;
+        let mut editor = TreeEditor::new(repo, parent.tree)?;
 
         for path in self.deleted_paths()? {
             editor.delete(path)?;
@@ -394,21 +354,20 @@ impl SparseStage {
 
         let (_, _tree_id) = editor.build(&mut summary)?;
 
-        let mut snapshot = self.snapshot.clone();
+        let mut snapshot = parent.clone();
         snapshot.id = Default::default();
-        snapshot.original = Some(self.snapshot.id);
-        snapshot.parent = Some(self.snapshot.id);
-        snapshot.parents = vec![self.snapshot.id];
+        snapshot.original = Some(parent.id);
+        snapshot.parent = Some(parent.id);
+        snapshot.parents = vec![parent.id];
         snapshot.tree = _tree_id;
         snapshot.tags.add(format!("device:{}", self.id));
         // Ensure the new snapshot sorts strictly after the base snapshot, so it
         // is always newer than the snapshot it was derived from.
         let now = Zoned::now();
-        let after_base = self
-            .snapshot
+        let after_base = parent
             .time
             .checked_add(rustic_core::jiff::Span::new().milliseconds(1))
-            .unwrap_or_else(|_| self.snapshot.time.clone());
+            .unwrap_or_else(|_| parent.time.clone());
         snapshot.time = now.max(after_base);
         summary.backup_end = Zoned::now();
         summary.backup_duration = summary

@@ -10,9 +10,9 @@ use std::{
 };
 
 use rustic_core::{
-    ErrorKind, IndexedFullStatus, Repository, RusticError, RusticResult,
+    ErrorKind, IndexedFullStatus, Open, Repository, RusticError, RusticResult,
     jiff::{Unit, Zoned},
-    repofile::{Node, NodeType, SnapshotSummary},
+    repofile::{Node, NodeType, SnapshotFile, SnapshotSummary},
 };
 
 use fuse_mt::{
@@ -42,6 +42,7 @@ struct Manifest {
 pub struct FuseFS {
     repo: IndexedRepo,
     device_id: String,
+    snapshot: RwLock<SnapshotFile>,
     vfs: Vfs,
     cache: Cache,
     /// Staging area for modified files. Not yet used by the read-only paths.
@@ -72,11 +73,14 @@ impl FuseFS {
         let base_dir = base_dir.into();
         let cache = Cache::new(base_dir.join("cache"))?;
         let device_id = Self::load_or_create_id(&base_dir)?;
-        let staging_area = SparseStage::new(base_dir.join("staging"), &repo, &device_id)?;
+        let staging_area = SparseStage::new(base_dir.join("staging"), &device_id)?;
         let open_files = RwLock::new(BTreeMap::new());
+
+        let snapshot = Self::base_snapshot(&repo, &device_id)?;
 
         Ok(Self {
             repo,
+            snapshot: RwLock::new(snapshot),
             device_id,
             vfs,
             cache,
@@ -84,6 +88,32 @@ impl FuseFS {
             open_files,
             now: SystemTime::now(),
             file_policy,
+        })
+    }
+
+    /// Selects the base snapshot for the staging area with the given id.
+    ///
+    /// The latest snapshot tagged with `device:{id}` is preferred. If there is
+    /// none, the latest snapshot in the repository is used.
+    fn base_snapshot<S: Open>(repo: &Repository<S>, id: &str) -> RusticResult<SnapshotFile> {
+        let tag = format!("device:{id}");
+        let tagged = repo.get_matching_snapshots(|snapshot| snapshot.tags.contains(&tag))?;
+        let latest = tagged
+            .into_iter()
+            .max_by_key(|snapshot| snapshot.time.clone());
+        let latest = match latest {
+            Some(snapshot) => Some(snapshot),
+            None => repo
+                .get_all_snapshots()?
+                .into_iter()
+                .max_by_key(|snapshot| snapshot.time.clone()),
+        };
+        latest.ok_or_else(|| {
+            RusticError::new(
+                ErrorKind::InvalidInput,
+                "Repository contains no snapshot to base the staging area on.",
+            )
+            .attach_context("staging_id", id.to_string())
         })
     }
 
@@ -154,12 +184,15 @@ impl FuseFS {
             }
         }
 
+        let existing_snapshot = self.snapshot.read().unwrap();
         let snapshot = self.staging_area.commit(
             &self.repo,
             &self.staging_area.files_directory(),
             &frozen_directory,
             &self.cache,
+            &*existing_snapshot,
         )?;
+        drop(existing_snapshot);
 
         // Unfreeze the handles. Files without concurrent writes fall back to the
         // freshly committed content, served from the cache.
@@ -188,11 +221,12 @@ impl FuseFS {
             self.snapshot()?;
         }
         let (tree, parents) = merge_branches(&self.repo, &self.device_id)?;
-        if self.staging_area.snapshot.tree == tree {
-            return Ok(self.staging_area.snapshot.clone());
+        let mut existing_snapshot = self.snapshot.write().unwrap();
+        if existing_snapshot.tree == tree {
+            return Ok(existing_snapshot.clone());
         }
 
-        let mut snapshot = self.staging_area.snapshot.clone();
+        let mut snapshot = existing_snapshot.clone();
         snapshot.id = Default::default();
         snapshot.original = Some(snapshot.id);
         snapshot.parent = Some(snapshot.id);
@@ -232,8 +266,7 @@ impl FuseFS {
             ))?
             .clone();
 
-        // TODO update snapshot
-        //self.staging_area.
+        *existing_snapshot = insert_snapshot.clone();
         Ok(insert_snapshot)
     }
 
