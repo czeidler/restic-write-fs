@@ -1,0 +1,4 @@
+[submodule "vendored/rustic_core"]
+	path = vendored/rustic_core
+	url = https://github.com/czeidler/rustic_core.git
+	branch = shared-fs
