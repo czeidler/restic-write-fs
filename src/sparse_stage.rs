@@ -17,6 +17,7 @@ use rustic_core::{
 /// Instead, only the added/modified and deleted files and directories are
 /// tracked. The snapshot itself is never modified; [`SparseStage::commit`]
 /// writes the changes into the repository and stores a new snapshot.
+#[derive(Debug)]
 pub struct SparseStage {
     /// Human readable identifier of this staging area.
     ///

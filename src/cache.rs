@@ -13,6 +13,7 @@ use rustic_core::{
 /// Stores files content under using their hashes as keys, e.g. blobs/a1/abcdef123456890
 /// Futhermore, it stores paths of the cached blobs in "paths" directory as links to the blobs.
 /// E.g. paths/path/to/file/0 -> blobs/a1/abcdef123456890
+#[derive(Debug)]
 pub struct Cache {
     dir: PathBuf,
 }

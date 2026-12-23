@@ -13,6 +13,7 @@ use rustic_core::{
 
 use crate::{SparseStage, cache::Cache};
 
+#[derive(Debug)]
 pub struct VFSFile {
     /// Path of the file within the snapshot.
     path: PathBuf,
@@ -20,6 +21,7 @@ pub struct VFSFile {
     file: RwLock<VFSOpenFile>,
 }
 
+#[derive(Debug)]
 enum VFSOpenFile {
     /// Reads data from the cache and falls back to the restic file
     ReadFile(CachedOpenFile),
@@ -185,7 +187,11 @@ impl VFSFile {
             unreachable!("file was upgraded to a WriteFile");
         };
         file.seek(SeekFrom::Start(offset as u64)).map_err(|err| {
-            RusticError::with_source(ErrorKind::InputOutput, "Failed to seek in staged file.", err)
+            RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to seek in staged file.",
+                err,
+            )
         })?;
         file.write_all(data).map_err(|err| {
             RusticError::with_source(ErrorKind::InputOutput, "Failed to write staged file.", err)
@@ -456,11 +462,7 @@ impl CachedOpenFile {
     ///
     /// * If the file could not be read.
     /// * If a blob could not be written to the cache.
-    pub fn store_in_cache(
-        &self,
-        file: &mut File,
-        cache: &Cache,
-    ) -> RusticResult<()> {
+    pub fn store_in_cache(&self, file: &mut File, cache: &Cache) -> RusticResult<()> {
         let mut buffer = Vec::new();
         file.seek(SeekFrom::Start(0)).map_err(|err| {
             RusticError::with_source(ErrorKind::InputOutput, "Failed to seek in file.", err)
