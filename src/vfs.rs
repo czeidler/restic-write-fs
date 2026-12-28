@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use strum::EnumString;
 
 use crate::cache::Cache;
-use crate::vfs_file::VFSFile;
+use crate::vfs_file::{CachedOpenFile, VFSFile};
 use crate::{SparseStage, merge_branches};
 
 /// A formatted snapshot.
@@ -624,7 +624,7 @@ impl Vfs {
             return Ok(None);
         }
         let node = self.node_from_path(path)?;
-        let file = VFSFile::new(&self.repo, path, &node)?;
+        let file = VFSFile::new(&self.repo, relative, &node)?;
         let fh = {
             let mut open_files = self.open_files.write().unwrap();
             let fh = open_files.last_key_value().map_or(0, |(fh, _)| *fh + 1);
@@ -773,6 +773,77 @@ impl Vfs {
             .into_iter()
             .find(|attr| name == OsStr::new(&attr.name))
             .map(|attr| attr.value.unwrap_or_default()))
+    }
+
+    /// Set the value of an extended attribute of the specified path.
+    ///
+    /// If the path is not staged yet, its current contents are copied into the
+    /// staging area first, so the attribute is applied to the staged copy.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The path to set the extended attribute for
+    /// * `name` - The name of the extended attribute
+    /// * `value` - The value of the extended attribute
+    ///
+    /// # Errors
+    ///
+    /// * If the path does not exist or is marked as deleted.
+    /// * If the path could not be staged.
+    /// * If the extended attribute could not be set.
+    pub fn setxattr(&self, path: &Path, name: &OsStr, value: &[u8]) -> RusticResult<()> {
+        let relative = path.strip_prefix("/").unwrap_or(path);
+        if relative.as_os_str().is_empty() {
+            return Err(RusticError::new(
+                ErrorKind::InvalidInput,
+                "Cannot set extended attributes on the root directory.",
+            )
+            .attach_context("path", path.display().to_string()));
+        }
+        if self.staged_path(path)?.is_none() {
+            self.stage_path(path)?;
+        }
+        self.staging_area.setxattr(relative, name, value)
+    }
+
+    /// Copies the repository contents of `path` into the staging area.
+    fn stage_path(&self, path: &Path) -> RusticResult<()> {
+        let relative = path.strip_prefix("/").unwrap_or(path);
+        let node = self.node_from_path(path)?;
+        if node.is_dir() {
+            self.staging_area.add_directory(relative)?;
+        } else if node.is_symlink() {
+            let target = node.node_type.to_link();
+            let staged = self.staging_area.staged_path(relative)?;
+            if let Some(parent) = staged.parent() {
+                fs::create_dir_all(parent).map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to create staging directory `{parent}`.",
+                        err,
+                    )
+                    .attach_context("path", parent.display().to_string())
+                })?;
+            }
+            staged_symlink(target, &staged)?;
+        } else {
+            let open_file = CachedOpenFile::from_node(&self.repo, &node)?;
+            VFSFile::stage_file(
+                &self.repo,
+                &self.cache,
+                &self.staging_area,
+                relative,
+                &open_file,
+            )?;
+        }
+        for attr in &node.meta.extended_attributes {
+            self.staging_area.setxattr(
+                relative,
+                OsStr::new(&attr.name),
+                attr.value.as_deref().unwrap_or_default(),
+            )?;
+        }
+        Ok(())
     }
 
     /// Get the link target of a symlink at the specified path.
@@ -1071,4 +1142,25 @@ fn staged_xattr_value(path: &Path, name: &OsStr) -> RusticResult<Option<Vec<u8>>
 #[cfg(any(windows, target_os = "openbsd"))]
 fn staged_xattr_value(_path: &Path, _name: &OsStr) -> RusticResult<Option<Vec<u8>>> {
     Ok(None)
+}
+
+/// Creates a symlink at `link` pointing to `target`.
+#[cfg(unix)]
+fn staged_symlink(target: &Path, link: &Path) -> RusticResult<()> {
+    std::os::unix::fs::symlink(target, link).map_err(|err| {
+        RusticError::with_source(
+            ErrorKind::InputOutput,
+            "Failed to create staged symlink `{link}`.",
+            err,
+        )
+        .attach_context("path", link.display().to_string())
+    })
+}
+
+#[cfg(not(unix))]
+fn staged_symlink(_target: &Path, _link: &Path) -> RusticResult<()> {
+    Err(RusticError::new(
+        ErrorKind::Unsupported,
+        "Symlinks are not supported on this platform.",
+    ))
 }

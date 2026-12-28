@@ -347,7 +347,7 @@ impl VFSFile {
     ///
     /// All blobs are first retrieved into the cache, then the file is written
     /// into the staging area.
-    fn stage_file<S: IndexedFull>(
+    pub(crate) fn stage_file<S: IndexedFull>(
         repo: &Repository<S>,
         cache: &Cache,
         staging_area: &SparseStage,

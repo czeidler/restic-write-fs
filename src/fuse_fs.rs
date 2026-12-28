@@ -236,6 +236,21 @@ impl FilesystemMT for FuseFS {
             }
         }
     }
+
+    fn setxattr(
+        &self,
+        _req: RequestInfo,
+        path: &Path,
+        name: &OsStr,
+        value: &[u8],
+        _flags: u32,
+        _position: u32,
+    ) -> ResultEmpty {
+        self.vfs
+            .setxattr(path, name, value)
+            .map_err(|_| libc::ENOENT)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

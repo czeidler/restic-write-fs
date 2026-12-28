@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeSet,
+    ffi::OsStr,
     fs::{self, File},
     io,
     path::{Component, Path, PathBuf},
@@ -9,7 +10,7 @@ use crate::tree_editor::TreeEditor;
 use rustic_core::{
     DataId, ErrorKind, IndexedTree, Open, Repository, RusticError, RusticResult,
     jiff::{Timestamp, Unit, Zoned},
-    repofile::{Metadata, Node, NodeType, SnapshotFile, SnapshotSummary},
+    repofile::{ExtendedAttribute, Metadata, Node, NodeType, SnapshotFile, SnapshotSummary},
 };
 
 /// Allows to edit a snapshot without checking out the whole root tree.
@@ -231,6 +232,35 @@ impl SparseStage {
         self.unmark_deleted(&path)
     }
 
+    /// Sets an extended attribute on a staged file or directory.
+    ///
+    /// The path must already be staged; use [`SparseStage::add`] or
+    /// [`SparseStage::add_directory`] to stage it first.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The path within the snapshot
+    /// * `name` - The name of the extended attribute
+    /// * `value` - The value of the extended attribute
+    ///
+    /// # Errors
+    ///
+    /// * If `path` is not a valid relative snapshot path.
+    /// * If `path` is not staged.
+    /// * If the extended attribute could not be set.
+    pub fn setxattr(&self, path: impl AsRef<Path>, name: &OsStr, value: &[u8]) -> RusticResult<()> {
+        let path = relative_path(path.as_ref())?;
+        let staged = self.files_directory().join(&path);
+        if fs::symlink_metadata(&staged).is_err() {
+            return Err(RusticError::new(
+                ErrorKind::InvalidInput,
+                "Cannot set extended attribute on unstaged path `{path}`.",
+            )
+            .attach_context("path", path.display().to_string()));
+        }
+        staged_set_xattr(&staged, name, value)
+    }
+
     /// Stages the deletion of `path` from the snapshot.
     ///
     /// If `path` is a directory, the whole directory is deleted. A previously
@@ -345,7 +375,8 @@ impl SparseStage {
                         "Unexpected missing file name",
                     ));
                 };
-                let node = Node::new_node(file_name, NodeType::Dir, Metadata::default());
+                let mut node = Node::new_node(file_name, NodeType::Dir, Metadata::default());
+                set_staged_xattrs(&mut node.meta, &local)?;
                 editor.insert(path, node)?;
             } else {
                 let node = self.file_node(repo, cache, &local, &path, &mut summary)?;
@@ -444,6 +475,7 @@ impl SparseStage {
             .ok()
             .map(|time| Timestamp::try_from(time).ok())
             .flatten();
+        set_staged_xattrs(&mut node.meta, local)?;
         node.content = Some(content);
         Ok(node)
     }
@@ -492,6 +524,62 @@ fn relative_path(path: &Path) -> RusticResult<PathBuf> {
         .attach_context("path", path.display().to_string()));
     }
     Ok(path.to_path_buf())
+}
+
+/// Sets an extended attribute on a local staged path.
+#[cfg(not(any(windows, target_os = "openbsd")))]
+fn staged_set_xattr(path: &Path, name: &OsStr, value: &[u8]) -> RusticResult<()> {
+    xattr::set(path, name, value).map_err(|err| {
+        RusticError::with_source(
+            ErrorKind::InputOutput,
+            "Failed to set extended attribute `{name:?}` on staged path `{path}`.",
+            err,
+        )
+        .attach_context("path", path.display().to_string())
+    })
+}
+
+#[cfg(any(windows, target_os = "openbsd"))]
+fn staged_set_xattr(_path: &Path, _name: &OsStr, _value: &[u8]) -> RusticResult<()> {
+    Err(RusticError::new(
+        ErrorKind::Unsupported,
+        "Extended attributes are not supported on this platform.",
+    ))
+}
+
+/// Reads all extended attributes of a local staged path into `meta`.
+#[cfg(not(any(windows, target_os = "openbsd")))]
+fn set_staged_xattrs(meta: &mut Metadata, path: &Path) -> RusticResult<()> {
+    let names = xattr::list(path).map_err(|err| {
+        RusticError::with_source(
+            ErrorKind::InputOutput,
+            "Failed to list extended attributes of staged path `{path}`.",
+            err,
+        )
+        .attach_context("path", path.display().to_string())
+    })?;
+    meta.extended_attributes = names
+        .map(|name| {
+            let value = xattr::get(path, &name).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to read extended attribute `{name:?}` of staged path `{path}`.",
+                    err,
+                )
+                .attach_context("path", path.display().to_string())
+            })?;
+            Ok(ExtendedAttribute {
+                name: name.to_string_lossy().into_owned(),
+                value,
+            })
+        })
+        .collect::<RusticResult<Vec<_>>>()?;
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "openbsd"))]
+fn set_staged_xattrs(_meta: &mut Metadata, _path: &Path) -> RusticResult<()> {
+    Ok(())
 }
 
 /// Collects all files below `directory` as paths relative to it.

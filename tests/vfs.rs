@@ -110,6 +110,7 @@ fn getattr_returns_repository_metadata() -> RusticResult<()> {
     Ok(())
 }
 
+#[cfg(not(any(windows, target_os = "openbsd")))]
 #[test]
 fn getattr_prefers_staged_file() -> RusticResult<()> {
     let mut test = TestRepo::new()?;
@@ -119,9 +120,15 @@ fn getattr_prefers_staged_file() -> RusticResult<()> {
     let base = tempfile::tempdir().unwrap();
     let vfs = vfs_for(&test, base.path())?;
 
-    let staged = base.path().join("staging/files/file.txt");
-    fs::create_dir_all(staged.parent().unwrap()).unwrap();
-    fs::write(&staged, "much longer staged contents").unwrap();
+    // Stage the file via setxattr, then write new contents through the VFS.
+    vfs.setxattr(
+        Path::new("/file.txt"),
+        std::ffi::OsStr::new("user.stage"),
+        b"",
+    )?;
+    let fh = vfs.open(Path::new("/file.txt"))?.expect("file handle");
+    vfs.write(fh, 0, b"much longer staged contents".to_vec())?
+        .expect("written bytes");
 
     let (meta, node_type) = vfs.getattr(Path::new("/file.txt"))?;
     assert_eq!(node_type, NodeType::File);
@@ -154,10 +161,11 @@ fn xattr_prefers_staged_file() -> RusticResult<()> {
     let base = tempfile::tempdir().unwrap();
     let vfs = vfs_for(&test, base.path())?;
 
-    let staged = base.path().join("staging/files/file.txt");
-    fs::create_dir_all(staged.parent().unwrap()).unwrap();
-    fs::write(&staged, "staged").unwrap();
-    xattr::set(&staged, "user.test", b"value").unwrap();
+    vfs.setxattr(
+        Path::new("/file.txt"),
+        std::ffi::OsStr::new("user.test"),
+        b"value",
+    )?;
 
     let names = vfs.listxattr(Path::new("/file.txt"))?;
     assert!(names.contains(&"user.test".to_string()));
@@ -188,5 +196,58 @@ fn readlink_prefers_staged_symlink() -> RusticResult<()> {
 
     assert_eq!(vfs.readlink(Path::new("/link"))?, "target");
     assert!(vfs.readlink(Path::new("/file.txt")).is_err());
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "openbsd")))]
+#[test]
+fn setxattr_stages_repository_file() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    vfs.setxattr(
+        Path::new("/file.txt"),
+        std::ffi::OsStr::new("user.test"),
+        b"value",
+    )?;
+    assert_eq!(
+        vfs.getxattr(Path::new("/file.txt"), std::ffi::OsStr::new("user.test"))?,
+        Some(b"value".to_vec())
+    );
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "openbsd")))]
+#[test]
+fn setxattr_is_committed() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    vfs.setxattr(
+        Path::new("/file.txt"),
+        std::ffi::OsStr::new("user.test"),
+        b"value",
+    )?;
+    let snapshot = vfs.snapshot()?;
+    test.refresh()?;
+
+    let node = test
+        .repo
+        .node_from_snapshot_and_path(&snapshot, "file.txt")?;
+    let attr = node
+        .meta
+        .extended_attributes
+        .iter()
+        .find(|attr| attr.name == "user.test")
+        .expect("xattr missing from committed node");
+    assert_eq!(attr.value.as_deref(), Some(b"value".as_slice()));
     Ok(())
 }
