@@ -8,7 +8,7 @@ use std::{
 
 use rustic_core::{
     RusticResult,
-    repofile::{Node, NodeType},
+    repofile::{Metadata, Node, NodeType},
 };
 
 use fuse_mt::{
@@ -17,10 +17,7 @@ use fuse_mt::{
     Xattr,
 };
 
-use crate::{
-    vfs::{FilePolicy, Vfs},
-    vfs_file::VFSFile,
-};
+use crate::vfs::{FilePolicy, Vfs};
 
 pub struct FuseFS {
     now: SystemTime,
@@ -56,8 +53,8 @@ impl FuseFS {
     }
 }
 
-fn node_to_filetype(node: &Node) -> FileType {
-    match node.node_type {
+fn node_type_to_filetype(node_type: &NodeType) -> FileType {
+    match node_type {
         NodeType::File => FileType::RegularFile,
         NodeType::Dir => FileType::Directory,
         NodeType::Symlink { .. } => FileType::Symlink,
@@ -84,32 +81,32 @@ fn node_to_linktarget(node: &Node) -> Option<&OsStr> {
     }
 }
 
-fn node_to_file_attr(node: &Node, now: SystemTime) -> FileAttr {
+fn metadata_to_file_attr(meta: &Metadata, node_type: &NodeType, now: SystemTime) -> FileAttr {
     FileAttr {
         // Size in bytes
-        size: node.meta.size,
+        size: meta.size,
         // Size in blocks
         blocks: 0,
         // Time of last access
-        atime: node.meta.atime.map(SystemTime::from).unwrap_or(now),
+        atime: meta.atime.map(SystemTime::from).unwrap_or(now),
         // Time of last modification
-        mtime: node.meta.mtime.map(SystemTime::from).unwrap_or(now),
+        mtime: meta.mtime.map(SystemTime::from).unwrap_or(now),
         // Time of last metadata change
-        ctime: node.meta.ctime.map(SystemTime::from).unwrap_or(now),
+        ctime: meta.ctime.map(SystemTime::from).unwrap_or(now),
         // Time of creation (macOS only)
         crtime: now,
         // Kind of file (directory, file, pipe, etc.)
-        kind: node_to_filetype(node),
+        kind: node_type_to_filetype(node_type),
         // Permissions
-        perm: node.meta.mode.unwrap_or(0o755) as u16,
+        perm: meta.mode.unwrap_or(0o755) as u16,
         // Number of hard links
-        nlink: node.meta.links.try_into().unwrap_or(1),
+        nlink: meta.links.try_into().unwrap_or(1),
         // User ID
-        uid: node.meta.uid.unwrap_or(0),
+        uid: meta.uid.unwrap_or(0),
         // Group ID
-        gid: node.meta.gid.unwrap_or(0),
+        gid: meta.gid.unwrap_or(0),
         // Device ID (if special file)
-        rdev: node_type_to_rdev(&node.node_type),
+        rdev: node_type_to_rdev(node_type),
         // Flags (macOS only; see chflags(2))
         flags: 0,
     }
@@ -117,8 +114,11 @@ fn node_to_file_attr(node: &Node, now: SystemTime) -> FileAttr {
 
 impl FilesystemMT for FuseFS {
     fn getattr(&self, _req: RequestInfo, path: &Path, _fh: Option<u64>) -> ResultEntry {
-        let node = self.node_from_path(path)?;
-        Ok((Duration::from_secs(1), node_to_file_attr(&node, self.now)))
+        let (meta, node_type) = self.vfs.getattr(path).map_err(|_| libc::ENOENT)?;
+        Ok((
+            Duration::from_secs(1),
+            metadata_to_file_attr(&meta, &node_type, self.now),
+        ))
     }
 
     #[cfg(not(windows))]
@@ -208,7 +208,7 @@ impl FilesystemMT for FuseFS {
             .into_iter()
             .map(|node| DirectoryEntry {
                 name: node.name().to_os_string(),
-                kind: node_to_filetype(&node),
+                kind: node_type_to_filetype(&node.node_type),
             })
             .collect();
         Ok(result)
@@ -288,7 +288,7 @@ mod tests {
             NodeType::Dev { device: u64::MAX },
             Metadata::default(),
         );
-        let attr = node_to_file_attr(&node, SystemTime::now());
+        let attr = metadata_to_file_attr(&node.meta, &node.node_type, SystemTime::now());
         assert_eq!(attr.rdev, 0);
     }
 

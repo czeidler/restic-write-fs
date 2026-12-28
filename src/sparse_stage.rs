@@ -455,7 +455,7 @@ impl SparseStage {
 
     /// Returns whether `path` is marked as deleted.
     pub fn is_deleted(&self, path: &Path) -> bool {
-        self.deleted_directory().join(path).exists()
+        self.deleted_directory().join(path).is_file()
     }
 
     /// Removes the deletion marker for `path`, if any.

@@ -9,7 +9,7 @@ use std::{
 
 use bytes::Bytes;
 use runtime_format::{FormatArgs, FormatKey, FormatKeyError};
-use rustic_core::jiff::{Unit, Zoned};
+use rustic_core::jiff::{Timestamp, Unit, Zoned};
 use rustic_core::repofile::{Metadata, Node, NodeType, SnapshotFile, SnapshotSummary};
 use rustic_core::{
     ErrorKind, IndexedFull, IndexedFullStatus, Open, Repository, RusticError, RusticResult, TreeId,
@@ -659,6 +659,47 @@ impl Vfs {
         })?))
     }
 
+    /// Get the metadata and node type for the specified path.
+    ///
+    /// Staged files and directories take precedence over the repository
+    /// contents. If the path is marked as deleted in the staging area, an
+    /// error is returned.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The path to get the attributes for
+    ///
+    /// # Errors
+    ///
+    /// * If the path does not exist or is marked as deleted.
+    pub fn getattr(&self, path: &Path) -> RusticResult<(Metadata, NodeType)> {
+        let relative = path.strip_prefix("/").unwrap_or(path);
+        if !relative.as_os_str().is_empty() {
+            if self.staging_area.is_deleted(relative) {
+                return Err(RusticError::new(
+                    ErrorKind::Vfs,
+                    "Path `{path}` is marked as deleted in the staging area.",
+                )
+                .attach_context("path", path.display().to_string()));
+            }
+            let staged = self.staging_area.staged_path(relative)?;
+            match fs::symlink_metadata(&staged) {
+                Ok(metadata) => return staged_metadata(&staged, &metadata),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to read metadata of staged path `{staged}`.",
+                        err,
+                    )
+                    .attach_context("path", staged.display().to_string()));
+                }
+            }
+        }
+        let node = self.node_from_path(path)?;
+        Ok((node.meta, node.node_type))
+    }
+
     /// Get a [`Node`] from the specified path.
     ///
     /// # Arguments
@@ -763,4 +804,93 @@ impl Vfs {
         };
         Ok(result)
     }
+}
+
+/// Maps local file system metadata of a staged path to [`Metadata`] and [`NodeType`].
+fn staged_metadata(path: &Path, metadata: &fs::Metadata) -> RusticResult<(Metadata, NodeType)> {
+    let node_type = if metadata.is_dir() {
+        NodeType::Dir
+    } else if metadata.is_symlink() {
+        let target = fs::read_link(path).map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to read link target of staged path `{path}`.",
+                err,
+            )
+            .attach_context("path", path.display().to_string())
+        })?;
+        NodeType::from_link(&target)
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{FileTypeExt, MetadataExt};
+            let file_type = metadata.file_type();
+            if file_type.is_fifo() {
+                NodeType::Fifo
+            } else if file_type.is_socket() {
+                NodeType::Socket
+            } else if file_type.is_char_device() {
+                NodeType::Chardev {
+                    device: metadata.rdev(),
+                }
+            } else if file_type.is_block_device() {
+                NodeType::Dev {
+                    device: metadata.rdev(),
+                }
+            } else {
+                NodeType::File
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            NodeType::File
+        }
+    };
+
+    #[cfg(unix)]
+    let (mode, uid, gid, inode, device_id, links, ctime) = {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        (
+            Some(metadata.permissions().mode() & 0o7777),
+            Some(metadata.uid()),
+            Some(metadata.gid()),
+            metadata.ino(),
+            metadata.dev(),
+            metadata.nlink(),
+            Timestamp::new(metadata.ctime(), metadata.ctime_nsec() as i32).ok(),
+        )
+    };
+    #[cfg(not(unix))]
+    let (mode, uid, gid, inode, device_id, links, ctime) = (
+        Some(if metadata.is_dir() { 0o755 } else { 0o644 }),
+        None,
+        None,
+        0,
+        0,
+        1,
+        None,
+    );
+
+    let meta = Metadata {
+        mode,
+        mtime: metadata
+            .modified()
+            .ok()
+            .and_then(|time| Timestamp::try_from(time).ok()),
+        atime: metadata
+            .accessed()
+            .ok()
+            .and_then(|time| Timestamp::try_from(time).ok()),
+        ctime,
+        uid,
+        gid,
+        user: None,
+        group: None,
+        inode,
+        device_id,
+        size: if metadata.is_dir() { 0 } else { metadata.len() },
+        links,
+        extended_attributes: Vec::new(),
+    };
+    Ok((meta, node_type))
 }

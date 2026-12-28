@@ -1,0 +1,147 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    str::FromStr,
+};
+
+use restic_shared_fs::vfs::Vfs;
+use rustic_backend::BackendOptions;
+use rustic_core::{
+    BackupOptions, ConfigOptions, Credentials, IndexedFullStatus, KeyOptions, PathList, Repository,
+    RepositoryBackends, RepositoryOptions, RusticResult, SnapshotOptions,
+    repofile::{MasterKey, NodeType},
+};
+use tempfile::TempDir;
+
+struct TestRepo {
+    _temp: TempDir,
+    source: TempDir,
+    repo: Repository<IndexedFullStatus>,
+    options: RepositoryOptions,
+    backends: RepositoryBackends,
+    credentials: Credentials,
+}
+
+impl TestRepo {
+    fn new() -> RusticResult<Self> {
+        let temp = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let credentials = Credentials::Masterkey(MasterKey::new());
+        let backends = BackendOptions::default()
+            .repository(temp.path().to_str().unwrap())
+            .to_backends()
+            .unwrap();
+
+        let options = RepositoryOptions::default();
+        let key_opts = KeyOptions::default();
+        let config_opts = ConfigOptions::default();
+        let repo = Repository::new(&options, &backends)
+            .unwrap()
+            .init(&credentials, &key_opts, &config_opts)
+            .unwrap()
+            .to_indexed()
+            .unwrap();
+
+        Ok(Self {
+            _temp: temp,
+            source,
+            repo,
+            options,
+            backends,
+            credentials,
+        })
+    }
+
+    fn refresh(&mut self) -> RusticResult<()> {
+        self.repo = Repository::new(&self.options, &self.backends)?
+            .open(&self.credentials)?
+            .to_indexed()?;
+        Ok(())
+    }
+
+    fn snapshot(&mut self) -> RusticResult<rustic_core::repofile::SnapshotFile> {
+        let snapshot = SnapshotOptions::default().to_snapshot()?;
+        let snapshot = self.repo.backup(
+            &BackupOptions::default()
+                .parent_opts(rustic_core::ParentOptions::default().force(true))
+                .as_path(PathBuf::from_str("/").unwrap()),
+            &PathList::from_string(self.source.path().to_str().unwrap())?,
+            snapshot,
+        )?;
+        self.refresh()?;
+        Ok(snapshot)
+    }
+
+    fn write(&self, name: &str, contents: &str) {
+        let path = self.source.path().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+}
+
+fn vfs_for(test: &TestRepo, base_dir: &Path) -> RusticResult<Vfs> {
+    let repo = Repository::new(&test.options, &test.backends)?
+        .open(&test.credentials)?
+        .to_indexed()?;
+    let snapshot = repo
+        .get_all_snapshots()?
+        .into_iter()
+        .max_by_key(|snapshot| snapshot.time.clone())
+        .unwrap();
+    let root = repo.node_from_snapshot_and_path(&snapshot, "")?;
+    Vfs::from_dir_node(repo, &root, base_dir)
+}
+
+#[test]
+fn getattr_returns_repository_metadata() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    let (meta, node_type) = vfs.getattr(Path::new("/file.txt"))?;
+    assert_eq!(node_type, NodeType::File);
+    assert_eq!(meta.size, "original".len() as u64);
+
+    let (_, node_type) = vfs.getattr(Path::new("/"))?;
+    assert_eq!(node_type, NodeType::Dir);
+    Ok(())
+}
+
+#[test]
+fn getattr_prefers_staged_file() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    let staged = base.path().join("staging/files/file.txt");
+    fs::create_dir_all(staged.parent().unwrap()).unwrap();
+    fs::write(&staged, "much longer staged contents").unwrap();
+
+    let (meta, node_type) = vfs.getattr(Path::new("/file.txt"))?;
+    assert_eq!(node_type, NodeType::File);
+    assert_eq!(meta.size, "much longer staged contents".len() as u64);
+    Ok(())
+}
+
+#[test]
+fn getattr_rejects_deleted_path() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    let marker = base.path().join("staging/deleted/file.txt");
+    fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    fs::write(&marker, b"").unwrap();
+
+    assert!(vfs.getattr(Path::new("/file.txt")).is_err());
+    Ok(())
+}
