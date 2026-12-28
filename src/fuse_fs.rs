@@ -200,6 +200,12 @@ impl FilesystemMT for FuseFS {
         Ok(())
     }
 
+    fn unlink(&self, _req: RequestInfo, parent: &Path, name: &OsStr) -> ResultEmpty {
+        let path = parent.join(name);
+        self.vfs.unlink(&path).map_err(|_| libc::ENOENT)?;
+        Ok(())
+    }
+
     fn listxattr(&self, _req: RequestInfo, path: &Path, size: u32) -> ResultXattr {
         let names = self.vfs.listxattr(path).map_err(|_| libc::ENOENT)?;
         let xattrs = names

@@ -619,7 +619,8 @@ impl Vfs {
     */
 
     pub fn open(&self, path: &Path) -> RusticResult<Option<u64>> {
-        if self.staging_area.is_deleted(path) {
+        let relative = path.strip_prefix("/").unwrap_or(path);
+        if self.staging_area.is_deleted(relative) {
             return Ok(None);
         }
         let node = self.node_from_path(path)?;
@@ -631,6 +632,33 @@ impl Vfs {
             fh
         };
         Ok(Some(fh))
+    }
+
+    /// Remove a file or directory from the snapshot.
+    ///
+    /// The removal is staged in the staging area and takes effect on the next
+    /// snapshot. Staged additions of the path are discarded.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The path to remove
+    ///
+    /// # Errors
+    ///
+    /// * If the path does not exist or is already marked as deleted.
+    /// * If the deletion marker could not be written.
+    pub fn unlink(&self, path: &Path) -> RusticResult<()> {
+        let relative = path.strip_prefix("/").unwrap_or(path);
+        if relative.as_os_str().is_empty() {
+            return Err(RusticError::new(
+                ErrorKind::InvalidInput,
+                "Cannot remove the root directory.",
+            )
+            .attach_context("path", path.display().to_string()));
+        }
+        // Ensure the path exists and is not already deleted.
+        self.getattr(path)?;
+        self.staging_area.remove(relative)
     }
 
     pub fn release(&self, fh: u64) {
@@ -774,11 +802,10 @@ impl Vfs {
         }
         let node = self.node_from_path(path)?;
         if !node.is_symlink() {
-            return Err(RusticError::new(
-                ErrorKind::Vfs,
-                "Path `{path}` is not a symlink.",
-            )
-            .attach_context("path", path.display().to_string()));
+            return Err(
+                RusticError::new(ErrorKind::Vfs, "Path `{path}` is not a symlink.")
+                    .attach_context("path", path.display().to_string()),
+            );
         }
         Ok(node.node_type.to_link().to_string_lossy().into_owned())
     }

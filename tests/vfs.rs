@@ -138,9 +138,7 @@ fn getattr_rejects_deleted_path() -> RusticResult<()> {
     let base = tempfile::tempdir().unwrap();
     let vfs = vfs_for(&test, base.path())?;
 
-    let marker = base.path().join("staging/deleted/file.txt");
-    fs::create_dir_all(marker.parent().unwrap()).unwrap();
-    fs::write(&marker, b"").unwrap();
+    vfs.unlink(Path::new("/file.txt"))?;
 
     assert!(vfs.getattr(Path::new("/file.txt")).is_err());
     Ok(())
