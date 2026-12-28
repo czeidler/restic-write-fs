@@ -173,3 +173,22 @@ fn xattr_prefers_staged_file() -> RusticResult<()> {
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn readlink_prefers_staged_symlink() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    let staged = base.path().join("staging/files/link");
+    fs::create_dir_all(staged.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("target", &staged).unwrap();
+
+    assert_eq!(vfs.readlink(Path::new("/link"))?, "target");
+    assert!(vfs.readlink(Path::new("/file.txt")).is_err());
+    Ok(())
+}

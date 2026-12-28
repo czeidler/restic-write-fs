@@ -1,5 +1,3 @@
-#[cfg(not(windows))]
-use std::os::unix::prelude::OsStrExt;
 use std::{
     ffi::{CString, OsStr},
     path::Path,
@@ -42,10 +40,6 @@ impl FuseFS {
         })
     }
 
-    fn node_from_path(&self, path: &Path) -> Result<Node, i32> {
-        self.vfs.node_from_path(path).map_err(|_| libc::ENOENT)
-    }
-
     fn dir_entries_from_path(&self, path: &Path) -> Result<Vec<Node>, i32> {
         self.vfs
             .dir_entries_from_path(path)
@@ -71,14 +65,6 @@ fn node_type_to_rdev(tpe: &NodeType) -> u32 {
         _ => 0,
     })
     .unwrap_or_default()
-}
-
-fn node_to_linktarget(node: &Node) -> Option<&OsStr> {
-    if node.is_symlink() {
-        Some(node.node_type.to_link().as_os_str())
-    } else {
-        None
-    }
 }
 
 fn metadata_to_file_attr(meta: &Metadata, node_type: &NodeType, now: SystemTime) -> FileAttr {
@@ -123,12 +109,8 @@ impl FilesystemMT for FuseFS {
 
     #[cfg(not(windows))]
     fn readlink(&self, _req: RequestInfo, path: &Path) -> ResultData {
-        let target = node_to_linktarget(&self.node_from_path(path)?)
-            .ok_or(libc::ENOSYS)?
-            .as_bytes()
-            .to_vec();
-
-        Ok(target)
+        let target = self.vfs.readlink(path).map_err(|_| libc::ENOENT)?;
+        Ok(target.into_bytes())
     }
 
     fn open(&self, _req: RequestInfo, path: &Path, _flags: u32) -> ResultOpen {

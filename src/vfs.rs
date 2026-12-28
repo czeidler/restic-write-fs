@@ -747,6 +747,42 @@ impl Vfs {
             .map(|attr| attr.value.unwrap_or_default()))
     }
 
+    /// Get the link target of a symlink at the specified path.
+    ///
+    /// Staged files and directories take precedence over the repository
+    /// contents. If the path is marked as deleted in the staging area, an
+    /// error is returned.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The path of the symlink
+    ///
+    /// # Errors
+    ///
+    /// * If the path does not exist, is marked as deleted, or is not a symlink.
+    pub fn readlink(&self, path: &Path) -> RusticResult<String> {
+        if let Some(staged) = self.staged_path(path)? {
+            let target = fs::read_link(&staged).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to read link target of staged path `{staged}`.",
+                    err,
+                )
+                .attach_context("path", staged.display().to_string())
+            })?;
+            return Ok(target.to_string_lossy().into_owned());
+        }
+        let node = self.node_from_path(path)?;
+        if !node.is_symlink() {
+            return Err(RusticError::new(
+                ErrorKind::Vfs,
+                "Path `{path}` is not a symlink.",
+            )
+            .attach_context("path", path.display().to_string()));
+        }
+        Ok(node.node_type.to_link().to_string_lossy().into_owned())
+    }
+
     /// Resolves the local path of a staged file or directory.
     ///
     /// Returns `Ok(None)` if the path is not staged. Returns an error if the
