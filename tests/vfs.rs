@@ -400,3 +400,73 @@ fn mkdir_then_rmdir_commits() -> RusticResult<()> {
         .is_err());
     Ok(())
 }
+
+#[test]
+fn readdir_merges_staging_area() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.write("dir/keep.txt", "keep");
+    test.write("dir/remove.txt", "remove");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    vfs.mkdir(Path::new("/newdir"))?;
+    vfs.unlink(Path::new("/dir/remove.txt"))?;
+    vfs.symlink(Path::new("/link"), Path::new("file.txt"))?;
+
+    let root: Vec<_> = vfs
+        .dir_entries_from_path(Path::new("/"))?
+        .into_iter()
+        .map(|node| node.name().into_owned())
+        .collect();
+    assert!(root.contains(&std::ffi::OsString::from("file.txt")));
+    assert!(root.contains(&std::ffi::OsString::from("dir")));
+    assert!(root.contains(&std::ffi::OsString::from("newdir")));
+    assert!(root.contains(&std::ffi::OsString::from("link")));
+
+    let dir: Vec<_> = vfs
+        .dir_entries_from_path(Path::new("/dir"))?
+        .into_iter()
+        .map(|node| node.name().into_owned())
+        .collect();
+    assert_eq!(dir, [std::ffi::OsString::from("keep.txt")]);
+
+    let newdir = vfs.dir_entries_from_path(Path::new("/newdir"))?;
+    assert!(newdir.is_empty());
+    Ok(())
+}
+
+#[test]
+fn open_uses_staged_file() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    // Stage the file and modify it through the VFS.
+    vfs.setxattr(
+        Path::new("/file.txt"),
+        std::ffi::OsStr::new("user.stage"),
+        b"",
+    )?;
+    let fh = vfs.open(Path::new("/file.txt"))?.expect("file handle");
+    vfs.write(fh, 0, b"updated!".to_vec())?.expect("written");
+    vfs.release(fh);
+
+    // Opening again must serve the staged contents, not the repository version.
+    let fh = vfs.open(Path::new("/file.txt"))?.expect("file handle");
+    let data = vfs.read(fh, 0, 64)?.expect("read data");
+    assert_eq!(&data[..], b"updated!");
+    vfs.release(fh);
+
+    // A file that only exists in the staging area can be opened as well.
+    vfs.link(Path::new("/file.txt"), Path::new("/hardlink"))?;
+    let fh = vfs.open(Path::new("/hardlink"))?.expect("file handle");
+    let data = vfs.read(fh, 0, 64)?.expect("read data");
+    assert_eq!(&data[..], b"updated!");
+    Ok(())
+}

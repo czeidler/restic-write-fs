@@ -58,6 +58,19 @@ impl VFSFile {
         })
     }
 
+    /// Creates a new file backed by an already staged file handle.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The path of the file within the snapshot
+    /// * `file` - The open handle of the staged file
+    pub fn from_staged_file(path: impl Into<PathBuf>, file: File) -> Self {
+        Self {
+            path: path.into(),
+            file: RwLock::new(VFSOpenFile::WriteFile(file)),
+        }
+    }
+
     /// The path of the file within the snapshot.
     #[must_use]
     pub fn path(&self) -> &Path {

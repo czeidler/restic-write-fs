@@ -137,6 +137,7 @@ impl SparseStage {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(&destination)
             .map_err(|err| {
                 RusticError::with_source(

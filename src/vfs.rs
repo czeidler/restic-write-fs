@@ -623,8 +623,24 @@ impl Vfs {
         if self.staging_area.is_deleted(relative) {
             return Ok(None);
         }
-        let node = self.node_from_path(path)?;
-        let file = VFSFile::new(&self.repo, relative, &node)?;
+        let file = if let Some(staged) = self.staged_path(path)? {
+            let metadata = fs::symlink_metadata(&staged).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to read metadata of staged path `{staged}`.",
+                    err,
+                )
+                .attach_context("path", staged.display().to_string())
+            })?;
+            if !metadata.is_file() {
+                return Ok(None);
+            }
+            let handle = self.staging_area.open_file(relative)?;
+            VFSFile::from_staged_file(relative, handle)
+        } else {
+            let node = self.node_from_path(path)?;
+            VFSFile::new(&self.repo, relative, &node)?
+        };
         let fh = {
             let mut open_files = self.open_files.write().unwrap();
             let fh = open_files.last_key_value().map_or(0, |(fh, _)| *fh + 1);
@@ -1099,62 +1115,136 @@ impl Vfs {
 
     /// Get a list of [`Node`]s from the specified directory path.
     ///
+    /// Staged entries take precedence over the repository contents and paths
+    /// marked as deleted in the staging area are removed from the result.
+    ///
     /// # Arguments
     ///
-    /// * `repo` - The repository to get the [`Node`] from
-    /// * `path` - The path to get the [`Tree`] at
+    /// * `path` - The path to get the directory entries for
     ///
     /// # Errors
     ///
-    /// * If the component name doesn't exist
+    /// * If the path does not exist
+    /// * If the path is marked as deleted in the staging area
     ///
     /// # Returns
     ///
     /// The list of [`Node`]s at the specified path
-    ///
-    /// [`Tree`]: crate::repofile::Tree
-    ///
-    /// # Panics
-    ///
-    /// * Panics if the path is not a directory.
     pub fn dir_entries_from_path(&self, path: &Path) -> RusticResult<Vec<Node>> {
-        let result = match self.tree.get_path(path).map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::Vfs,
-                "Failed to get tree at given path `{path}`",
-                err,
-            )
-            .attach_context("path", path.display().to_string())
-            .ask_report()
-        })? {
-            VfsPath::RusticPath(tree_id, path) => {
-                let node = self.repo.node_from_path(*tree_id, &path)?;
-                if node.is_dir() {
-                    let tree = self.repo.get_tree(&node.subtree.unwrap())?;
-                    tree.nodes
-                } else {
-                    Vec::new()
+        let relative = path.strip_prefix("/").unwrap_or(path);
+        let staged_dir = if relative.as_os_str().is_empty() {
+            Some(self.staging_area.files_directory())
+        } else {
+            self.staged_path(path)?
+        };
+        let staged_is_dir = match &staged_dir {
+            Some(dir) => fs::symlink_metadata(dir)
+                .map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to read metadata of staged path `{dir}`.",
+                        err,
+                    )
+                    .attach_context("path", dir.display().to_string())
+                })?
+                .is_dir(),
+            None => false,
+        };
+
+        let mut entries: BTreeMap<OsString, Node> = BTreeMap::new();
+        let base = (|| -> RusticResult<()> {
+            let path = self.tree.get_path(path).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::Vfs,
+                    "Failed to get tree at given path `{path}`",
+                    err,
+                )
+                .attach_context("path", path.display().to_string())
+                .ask_report()
+            })?;
+            match path {
+                VfsPath::RusticPath(tree_id, path) => {
+                    let node = self.repo.node_from_path(*tree_id, &path)?;
+                    if node.is_dir() {
+                        let tree = self.repo.get_tree(&node.subtree.unwrap())?;
+                        for node in tree.nodes {
+                            entries.insert(node.name().to_os_string(), node);
+                        }
+                    }
+                    Ok(())
                 }
-            }
-            VfsPath::VirtualTree(virtual_tree) => virtual_tree
-                .iter()
-                .map(|(name, tree)| {
-                    let node_type = match tree {
-                        VfsTree::Link(target) => NodeType::from_link(Path::new(target)),
-                        _ => NodeType::Dir,
-                    };
-                    Node::new_node(name, node_type, Metadata::default())
-                })
-                .collect(),
-            VfsPath::Link(str) => {
-                return Err(RusticError::new(
+                VfsPath::VirtualTree(virtual_tree) => {
+                    for (name, tree) in virtual_tree {
+                        let node_type = match tree {
+                            VfsTree::Link(target) => NodeType::from_link(Path::new(target)),
+                            _ => NodeType::Dir,
+                        };
+                        entries.insert(
+                            name.clone(),
+                            Node::new_node(name, node_type, Metadata::default()),
+                        );
+                    }
+                    Ok(())
+                }
+                VfsPath::Link(str) => Err(RusticError::new(
                     ErrorKind::Vfs,
                     "No directory entries for symlink `{symlink}` found. Is the path valid unicode?",
                 )
-                .attach_context("symlink", str.to_string_lossy().to_string()));
+                .attach_context("symlink", str.to_string_lossy().to_string())),
             }
-        };
-        Ok(result)
+        })();
+
+        if let Err(err) = base
+            && staged_dir.is_none()
+        {
+            return Err(err);
+        }
+
+        let deleted_dir = self.staging_area.deleted_directory().join(relative);
+        if let Ok(read_dir) = fs::read_dir(&deleted_dir) {
+            for entry in read_dir.flatten() {
+                if entry.path().is_file() {
+                    entries.remove(&entry.file_name());
+                }
+            }
+        }
+
+        if staged_is_dir
+            && let Some(staged_dir) = staged_dir
+        {
+            let read_dir = fs::read_dir(&staged_dir).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to read staged directory `{staged_dir}`.",
+                    err,
+                )
+                .attach_context("path", staged_dir.display().to_string())
+            })?;
+            for entry in read_dir {
+                let entry = entry.map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to read entry of staged directory `{staged_dir}`.",
+                        err,
+                    )
+                    .attach_context("path", staged_dir.display().to_string())
+                })?;
+                let name = entry.file_name();
+                let child = entry.path();
+                let metadata = fs::symlink_metadata(&child).map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to read metadata of staged path `{child}`.",
+                        err,
+                    )
+                    .attach_context("path", child.display().to_string())
+                })?;
+                let (meta, node_type) = staged_metadata(&child, &metadata)?;
+                entries.insert(name.clone(), Node::new_node(&name, node_type, meta));
+            }
+        }
+
+        Ok(entries.into_values().collect())
     }
 }
 
