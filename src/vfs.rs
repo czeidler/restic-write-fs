@@ -673,31 +673,107 @@ impl Vfs {
     ///
     /// * If the path does not exist or is marked as deleted.
     pub fn getattr(&self, path: &Path) -> RusticResult<(Metadata, NodeType)> {
-        let relative = path.strip_prefix("/").unwrap_or(path);
-        if !relative.as_os_str().is_empty() {
-            if self.staging_area.is_deleted(relative) {
-                return Err(RusticError::new(
-                    ErrorKind::Vfs,
-                    "Path `{path}` is marked as deleted in the staging area.",
+        if let Some(staged) = self.staged_path(path)? {
+            let metadata = fs::symlink_metadata(&staged).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to read metadata of staged path `{staged}`.",
+                    err,
                 )
-                .attach_context("path", path.display().to_string()));
-            }
-            let staged = self.staging_area.staged_path(relative)?;
-            match fs::symlink_metadata(&staged) {
-                Ok(metadata) => return staged_metadata(&staged, &metadata),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => {
-                    return Err(RusticError::with_source(
-                        ErrorKind::InputOutput,
-                        "Failed to read metadata of staged path `{staged}`.",
-                        err,
-                    )
-                    .attach_context("path", staged.display().to_string()));
-                }
-            }
+                .attach_context("path", staged.display().to_string())
+            })?;
+            return staged_metadata(&staged, &metadata);
         }
         let node = self.node_from_path(path)?;
         Ok((node.meta, node.node_type))
+    }
+
+    /// List the extended attribute names of the specified path.
+    ///
+    /// Staged files and directories take precedence over the repository
+    /// contents. If the path is marked as deleted in the staging area, an
+    /// error is returned.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The path to list the extended attributes for
+    ///
+    /// # Errors
+    ///
+    /// * If the path does not exist or is marked as deleted.
+    /// * If the extended attributes of a staged path could not be read.
+    pub fn listxattr(&self, path: &Path) -> RusticResult<Vec<String>> {
+        if let Some(staged) = self.staged_path(path)? {
+            return staged_xattr_names(&staged);
+        }
+        let node = self.node_from_path(path)?;
+        Ok(node
+            .meta
+            .extended_attributes
+            .into_iter()
+            .map(|attr| attr.name)
+            .collect())
+    }
+
+    /// Get the value of an extended attribute of the specified path.
+    ///
+    /// Staged files and directories take precedence over the repository
+    /// contents. If the path is marked as deleted in the staging area, an
+    /// error is returned.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The path to get the extended attribute for
+    /// * `name` - The name of the extended attribute
+    ///
+    /// # Errors
+    ///
+    /// * If the path does not exist or is marked as deleted.
+    /// * If the extended attribute of a staged path could not be read.
+    ///
+    /// # Returns
+    ///
+    /// The value of the extended attribute, or `None` if it does not exist.
+    pub fn getxattr(&self, path: &Path, name: &OsStr) -> RusticResult<Option<Vec<u8>>> {
+        if let Some(staged) = self.staged_path(path)? {
+            return staged_xattr_value(&staged, name);
+        }
+        let node = self.node_from_path(path)?;
+        Ok(node
+            .meta
+            .extended_attributes
+            .into_iter()
+            .find(|attr| name == OsStr::new(&attr.name))
+            .map(|attr| attr.value.unwrap_or_default()))
+    }
+
+    /// Resolves the local path of a staged file or directory.
+    ///
+    /// Returns `Ok(None)` if the path is not staged. Returns an error if the
+    /// path is marked as deleted in the staging area.
+    fn staged_path(&self, path: &Path) -> RusticResult<Option<PathBuf>> {
+        let relative = path.strip_prefix("/").unwrap_or(path);
+        if relative.as_os_str().is_empty() {
+            return Ok(None);
+        }
+        if self.staging_area.is_deleted(relative) {
+            return Err(RusticError::new(
+                ErrorKind::Vfs,
+                "Path `{path}` is marked as deleted in the staging area.",
+            )
+            .attach_context("path", path.display().to_string()));
+        }
+        let staged = self.staging_area.staged_path(relative)?;
+        match fs::symlink_metadata(&staged) {
+            Ok(_) => Ok(Some(staged)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to read metadata of staged path `{staged}`.",
+                err,
+            )
+            .attach_context("path", staged.display().to_string())),
+        }
     }
 
     /// Get a [`Node`] from the specified path.
@@ -893,4 +969,43 @@ fn staged_metadata(path: &Path, metadata: &fs::Metadata) -> RusticResult<(Metada
         extended_attributes: Vec::new(),
     };
     Ok((meta, node_type))
+}
+
+/// Lists the extended attribute names of a staged path.
+#[cfg(not(any(windows, target_os = "openbsd")))]
+fn staged_xattr_names(path: &Path) -> RusticResult<Vec<String>> {
+    let names = xattr::list(path).map_err(|err| {
+        RusticError::with_source(
+            ErrorKind::InputOutput,
+            "Failed to list extended attributes of staged path `{path}`.",
+            err,
+        )
+        .attach_context("path", path.display().to_string())
+    })?;
+    Ok(names
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect())
+}
+
+#[cfg(any(windows, target_os = "openbsd"))]
+fn staged_xattr_names(_path: &Path) -> RusticResult<Vec<String>> {
+    Ok(Vec::new())
+}
+
+/// Reads the value of an extended attribute of a staged path.
+#[cfg(not(any(windows, target_os = "openbsd")))]
+fn staged_xattr_value(path: &Path, name: &OsStr) -> RusticResult<Option<Vec<u8>>> {
+    xattr::get(path, name).map_err(|err| {
+        RusticError::with_source(
+            ErrorKind::InputOutput,
+            "Failed to read extended attribute `{name:?}` of staged path `{path}`.",
+            err,
+        )
+        .attach_context("path", path.display().to_string())
+    })
+}
+
+#[cfg(any(windows, target_os = "openbsd"))]
+fn staged_xattr_value(_path: &Path, _name: &OsStr) -> RusticResult<Option<Vec<u8>>> {
+    Ok(None)
 }

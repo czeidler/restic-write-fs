@@ -145,3 +145,31 @@ fn getattr_rejects_deleted_path() -> RusticResult<()> {
     assert!(vfs.getattr(Path::new("/file.txt")).is_err());
     Ok(())
 }
+
+#[cfg(not(any(windows, target_os = "openbsd")))]
+#[test]
+fn xattr_prefers_staged_file() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    let staged = base.path().join("staging/files/file.txt");
+    fs::create_dir_all(staged.parent().unwrap()).unwrap();
+    fs::write(&staged, "staged").unwrap();
+    xattr::set(&staged, "user.test", b"value").unwrap();
+
+    let names = vfs.listxattr(Path::new("/file.txt"))?;
+    assert!(names.contains(&"user.test".to_string()));
+    assert_eq!(
+        vfs.getxattr(Path::new("/file.txt"), std::ffi::OsStr::new("user.test"))?,
+        Some(b"value".to_vec())
+    );
+    assert_eq!(
+        vfs.getxattr(Path::new("/file.txt"), std::ffi::OsStr::new("user.missing"))?,
+        None
+    );
+    Ok(())
+}

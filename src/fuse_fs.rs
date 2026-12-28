@@ -219,13 +219,11 @@ impl FilesystemMT for FuseFS {
     }
 
     fn listxattr(&self, _req: RequestInfo, path: &Path, size: u32) -> ResultXattr {
-        let node = self.node_from_path(path)?;
-        let xattrs = node
-            .meta
-            .extended_attributes
+        let names = self.vfs.listxattr(path).map_err(|_| libc::ENOENT)?;
+        let xattrs = names
             .into_iter()
             // convert into null-terminated [u8]
-            .filter_map(|a| CString::new(a.name).ok())
+            .filter_map(|name| CString::new(name).ok())
             .flat_map(|c| c.into_bytes_with_nul())
             .collect::<Vec<u8>>();
 
@@ -238,16 +236,9 @@ impl FilesystemMT for FuseFS {
     }
 
     fn getxattr(&self, _req: RequestInfo, path: &Path, name: &OsStr, size: u32) -> ResultXattr {
-        let node = self.node_from_path(path)?;
-        match node
-            .meta
-            .extended_attributes
-            .into_iter()
-            .find(|a| name == OsStr::new(&a.name))
-        {
+        match self.vfs.getxattr(path, name).map_err(|_| libc::ENOENT)? {
             None => Err(libc::ENOSYS),
-            Some(attr) => {
-                let value = attr.value.unwrap_or_default();
+            Some(value) => {
                 if size == 0 {
                     let len = u32::try_from(value.len()).unwrap_or(u32::MAX);
                     Ok(Xattr::Size(len))

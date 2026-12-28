@@ -26,6 +26,9 @@ thiserror = "2.0.21"
 [target.'cfg(not(windows))'.dependencies]
 libc = "0.2.180"
 
+[target.'cfg(not(any(windows, target_os = "openbsd")))'.dependencies]
+xattr = "1"
+
 [patch.crates-io]
 # Replace "crate-name" with the exact name of the package
 rustic_core = { path = "vendored/rustic_core/crates/core" }
