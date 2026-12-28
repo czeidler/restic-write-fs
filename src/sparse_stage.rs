@@ -232,6 +232,91 @@ impl SparseStage {
         self.unmark_deleted(&path)
     }
 
+    /// Stages a symbolic link at `path` pointing to `target`.
+    ///
+    /// Missing parent directories are created as well. Staging a path that was
+    /// previously marked as deleted removes the deletion marker.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The path of the symlink within the snapshot
+    /// * `target` - The link target
+    ///
+    /// # Errors
+    ///
+    /// * If `path` is not a valid relative snapshot path.
+    /// * If the symlink could not be created in the staging directory.
+    pub fn symlink(&self, path: impl AsRef<Path>, target: &Path) -> RusticResult<()> {
+        let path = relative_path(path.as_ref())?;
+        let destination = self.files_directory().join(&path);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to create staging directory `{parent}`.",
+                    err,
+                )
+                .attach_context("path", parent.display().to_string())
+            })?;
+        }
+        staged_symlink(target, &destination)?;
+        self.unmark_deleted(&path)
+    }
+
+    /// Stages a hard link at `new_path` pointing to the staged file `path`.
+    ///
+    /// The source path must already be staged. Missing parent directories of
+    /// `new_path` are created as well. Staging a path that was previously
+    /// marked as deleted removes the deletion marker.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The existing staged path within the snapshot
+    /// * `new_path` - The path of the new hard link within the snapshot
+    ///
+    /// # Errors
+    ///
+    /// * If either path is not a valid relative snapshot path.
+    /// * If the source path is not staged.
+    /// * If the hard link could not be created in the staging directory.
+    pub fn link(
+        &self,
+        path: impl AsRef<Path>,
+        new_path: impl AsRef<Path>,
+    ) -> RusticResult<()> {
+        let path = relative_path(path.as_ref())?;
+        let new_path = relative_path(new_path.as_ref())?;
+        let source = self.files_directory().join(&path);
+        if fs::symlink_metadata(&source).is_err() {
+            return Err(RusticError::new(
+                ErrorKind::InvalidInput,
+                "Cannot link unstaged path `{path}`.",
+            )
+            .attach_context("path", path.display().to_string()));
+        }
+        let destination = self.files_directory().join(&new_path);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to create staging directory `{parent}`.",
+                    err,
+                )
+                .attach_context("path", parent.display().to_string())
+            })?;
+        }
+        fs::hard_link(&source, &destination).map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to create hard link `{destination}` to `{source}`.",
+                err,
+            )
+            .attach_context("source", source.display().to_string())
+            .attach_context("destination", destination.display().to_string())
+        })?;
+        self.unmark_deleted(&new_path)
+    }
+
     /// Sets an extended attribute on a staged file or directory.
     ///
     /// The path must already be staged; use [`SparseStage::add`] or
@@ -277,24 +362,36 @@ impl SparseStage {
     pub fn remove(&self, path: impl AsRef<Path>) -> RusticResult<()> {
         let path = relative_path(path.as_ref())?;
         let staged = self.files_directory().join(&path);
-        if staged.is_dir() {
-            fs::remove_dir_all(&staged).map_err(|err| {
-                RusticError::with_source(
+        match fs::symlink_metadata(&staged) {
+            Ok(metadata) if metadata.is_dir() => {
+                fs::remove_dir_all(&staged).map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to discard staged directory `{staged}`.",
+                        err,
+                    )
+                    .attach_context("path", staged.display().to_string())
+                })?;
+            }
+            Ok(_) => {
+                fs::remove_file(&staged).map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to discard staged file `{staged}`.",
+                        err,
+                    )
+                    .attach_context("path", staged.display().to_string())
+                })?;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(RusticError::with_source(
                     ErrorKind::InputOutput,
-                    "Failed to discard staged directory `{staged}`.",
+                    "Failed to read metadata of staged path `{staged}`.",
                     err,
                 )
-                .attach_context("path", staged.display().to_string())
-            })?;
-        } else if staged.exists() {
-            fs::remove_file(&staged).map_err(|err| {
-                RusticError::with_source(
-                    ErrorKind::InputOutput,
-                    "Failed to discard staged file `{staged}`.",
-                    err,
-                )
-                .attach_context("path", staged.display().to_string())
-            })?;
+                .attach_context("path", staged.display().to_string()));
+            }
         }
 
         let marker = self.deleted_directory().join(&path);
@@ -365,10 +462,18 @@ impl SparseStage {
         for path in paths {
             let mut local = files_directory.join(&path);
             let frozen = frozen_directory.join(&path);
-            if frozen.exists() {
+            if fs::symlink_metadata(&frozen).is_ok() {
                 local = frozen;
             }
-            if local.is_dir() {
+            let metadata = fs::symlink_metadata(&local).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to read metadata of staged path `{local}`.",
+                    err,
+                )
+                .attach_context("path", local.display().to_string())
+            })?;
+            if metadata.is_dir() {
                 let Some(file_name) = path.file_name() else {
                     return Err(RusticError::new(
                         ErrorKind::Internal,
@@ -376,6 +481,25 @@ impl SparseStage {
                     ));
                 };
                 let mut node = Node::new_node(file_name, NodeType::Dir, Metadata::default());
+                set_staged_xattrs(&mut node.meta, &local)?;
+                editor.insert(path, node)?;
+            } else if metadata.is_symlink() {
+                let Some(file_name) = path.file_name() else {
+                    return Err(RusticError::new(
+                        ErrorKind::Internal,
+                        "Unexpected missing file name",
+                    ));
+                };
+                let target = fs::read_link(&local).map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to read link target of staged path `{local}`.",
+                        err,
+                    )
+                    .attach_context("path", local.display().to_string())
+                })?;
+                let mut node =
+                    Node::new_node(file_name, NodeType::from_link(&target), Metadata::default());
                 set_staged_xattrs(&mut node.meta, &local)?;
                 editor.insert(path, node)?;
             } else {
@@ -475,6 +599,13 @@ impl SparseStage {
             .ok()
             .map(|time| Timestamp::try_from(time).ok())
             .flatten();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            node.meta.links = metadata.nlink();
+            node.meta.inode = metadata.ino();
+            node.meta.device_id = metadata.dev();
+        }
         set_staged_xattrs(&mut node.meta, local)?;
         node.content = Some(content);
         Ok(node)
@@ -582,6 +713,27 @@ fn set_staged_xattrs(_meta: &mut Metadata, _path: &Path) -> RusticResult<()> {
     Ok(())
 }
 
+/// Creates a symlink at `link` pointing to `target`.
+#[cfg(unix)]
+fn staged_symlink(target: &Path, link: &Path) -> RusticResult<()> {
+    std::os::unix::fs::symlink(target, link).map_err(|err| {
+        RusticError::with_source(
+            ErrorKind::InputOutput,
+            "Failed to create staged symlink `{link}`.",
+            err,
+        )
+        .attach_context("path", link.display().to_string())
+    })
+}
+
+#[cfg(not(unix))]
+fn staged_symlink(_target: &Path, _link: &Path) -> RusticResult<()> {
+    Err(RusticError::new(
+        ErrorKind::Unsupported,
+        "Symlinks are not supported on this platform.",
+    ))
+}
+
 /// Collects all files below `directory` as paths relative to it.
 fn collect_paths(directory: &Path) -> RusticResult<BTreeSet<PathBuf>> {
     let mut paths = BTreeSet::new();
@@ -610,7 +762,10 @@ fn collect_paths(directory: &Path) -> RusticResult<BTreeSet<PathBuf>> {
                 .attach_context("path", current.display().to_string())
             })?;
             let path = entry.path();
-            if path.is_dir() {
+            let is_dir = fs::symlink_metadata(&path)
+                .map(|metadata| metadata.is_dir())
+                .unwrap_or(false);
+            if is_dir {
                 stack.push(path);
             } else if let Ok(relative) = path.strip_prefix(directory) {
                 paths.insert(relative.to_path_buf());

@@ -251,3 +251,71 @@ fn setxattr_is_committed() -> RusticResult<()> {
     assert_eq!(attr.value.as_deref(), Some(b"value".as_slice()));
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn symlink_creates_staged_symlink() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    vfs.symlink(Path::new("/link"), Path::new("file.txt"))?;
+
+    assert_eq!(vfs.readlink(Path::new("/link"))?, "file.txt");
+    let (_, node_type) = vfs.getattr(Path::new("/link"))?;
+    assert!(matches!(node_type, NodeType::Symlink { .. }));
+    assert!(vfs.symlink(Path::new("/link"), Path::new("other")).is_err());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn link_creates_staged_hard_link() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    vfs.link(Path::new("/file.txt"), Path::new("/hardlink.txt"))?;
+
+    let (meta, node_type) = vfs.getattr(Path::new("/hardlink.txt"))?;
+    assert_eq!(node_type, NodeType::File);
+    assert_eq!(meta.size, "original".len() as u64);
+    assert!(vfs.link(Path::new("/file.txt"), Path::new("/hardlink.txt")).is_err());
+    assert!(vfs.link(Path::new("/missing"), Path::new("/other")).is_err());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_and_link_are_committed() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    vfs.symlink(Path::new("/link"), Path::new("file.txt"))?;
+    vfs.link(Path::new("/file.txt"), Path::new("/hardlink.txt"))?;
+    let snapshot = vfs.snapshot()?;
+    test.refresh()?;
+
+    let link = test.repo.node_from_snapshot_and_path(&snapshot, "link")?;
+    assert!(link.is_symlink());
+    assert_eq!(link.node_type.to_link(), Path::new("file.txt"));
+
+    let hardlink = test
+        .repo
+        .node_from_snapshot_and_path(&snapshot, "hardlink.txt")?;
+    assert!(hardlink.is_file());
+    assert!(hardlink.meta.links > 1);
+    assert_ne!(hardlink.meta.inode, 0);
+    assert_ne!(hardlink.meta.device_id, 0);
+    Ok(())
+}

@@ -206,6 +206,38 @@ impl FilesystemMT for FuseFS {
         Ok(())
     }
 
+    fn symlink(
+        &self,
+        _req: RequestInfo,
+        parent: &Path,
+        name: &OsStr,
+        target: &Path,
+    ) -> ResultEntry {
+        let path = parent.join(name);
+        self.vfs.symlink(&path, target).map_err(|_| libc::EEXIST)?;
+        let (meta, node_type) = self.vfs.getattr(&path).map_err(|_| libc::ENOENT)?;
+        Ok((
+            Duration::from_secs(1),
+            metadata_to_file_attr(&meta, &node_type, self.now),
+        ))
+    }
+
+    fn link(
+        &self,
+        _req: RequestInfo,
+        path: &Path,
+        newparent: &Path,
+        newname: &OsStr,
+    ) -> ResultEntry {
+        let new_path = newparent.join(newname);
+        self.vfs.link(path, &new_path).map_err(|_| libc::EEXIST)?;
+        let (meta, node_type) = self.vfs.getattr(&new_path).map_err(|_| libc::ENOENT)?;
+        Ok((
+            Duration::from_secs(1),
+            metadata_to_file_attr(&meta, &node_type, self.now),
+        ))
+    }
+
     fn listxattr(&self, _req: RequestInfo, path: &Path, size: u32) -> ResultXattr {
         let names = self.vfs.listxattr(path).map_err(|_| libc::ENOENT)?;
         let xattrs = names

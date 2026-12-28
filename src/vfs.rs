@@ -661,6 +661,85 @@ impl Vfs {
         self.staging_area.remove(relative)
     }
 
+    /// Create a symbolic link at `path` pointing to `target`.
+    ///
+    /// The symlink is staged in the staging area and takes effect on the next
+    /// snapshot.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The path of the new symlink
+    /// * `target` - The link target
+    ///
+    /// # Errors
+    ///
+    /// * If the path is invalid or already exists.
+    /// * If the symlink could not be created in the staging area.
+    pub fn symlink(&self, path: &Path, target: &Path) -> RusticResult<()> {
+        let relative = path.strip_prefix("/").unwrap_or(path);
+        if relative.as_os_str().is_empty() {
+            return Err(RusticError::new(
+                ErrorKind::InvalidInput,
+                "Cannot create a symlink at the root directory.",
+            )
+            .attach_context("path", path.display().to_string()));
+        }
+        if self.getattr(path).is_ok() {
+            return Err(RusticError::new(
+                ErrorKind::InvalidInput,
+                "Path `{path}` already exists.",
+            )
+            .attach_context("path", path.display().to_string()));
+        }
+        self.staging_area.symlink(relative, target)
+    }
+
+    /// Create a hard link at `new_path` pointing to the existing file `path`.
+    ///
+    /// The hard link is staged in the staging area and takes effect on the next
+    /// snapshot.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The existing file
+    /// * `new_path` - The path of the new hard link
+    ///
+    /// # Errors
+    ///
+    /// * If either path is invalid or `new_path` already exists.
+    /// * If `path` is not a regular file.
+    /// * If the hard link could not be created in the staging area.
+    pub fn link(&self, path: &Path, new_path: &Path) -> RusticResult<()> {
+        let relative = path.strip_prefix("/").unwrap_or(path);
+        let new_relative = new_path.strip_prefix("/").unwrap_or(new_path);
+        if new_relative.as_os_str().is_empty() {
+            return Err(RusticError::new(
+                ErrorKind::InvalidInput,
+                "Cannot create a hard link at the root directory.",
+            )
+            .attach_context("path", new_path.display().to_string()));
+        }
+        if self.getattr(new_path).is_ok() {
+            return Err(RusticError::new(
+                ErrorKind::InvalidInput,
+                "Path `{new_path}` already exists.",
+            )
+            .attach_context("path", new_path.display().to_string()));
+        }
+        let (_, node_type) = self.getattr(path)?;
+        if !matches!(node_type, NodeType::File) {
+            return Err(RusticError::new(
+                ErrorKind::InvalidInput,
+                "Cannot create a hard link to non-file path `{path}`.",
+            )
+            .attach_context("path", path.display().to_string()));
+        }
+        if self.staged_path(path)?.is_none() {
+            self.stage_path(path)?;
+        }
+        self.staging_area.link(relative, new_relative)
+    }
+
     pub fn release(&self, fh: u64) {
         _ = self.open_files.write().unwrap().remove(&fh);
     }
@@ -814,18 +893,7 @@ impl Vfs {
             self.staging_area.add_directory(relative)?;
         } else if node.is_symlink() {
             let target = node.node_type.to_link();
-            let staged = self.staging_area.staged_path(relative)?;
-            if let Some(parent) = staged.parent() {
-                fs::create_dir_all(parent).map_err(|err| {
-                    RusticError::with_source(
-                        ErrorKind::InputOutput,
-                        "Failed to create staging directory `{parent}`.",
-                        err,
-                    )
-                    .attach_context("path", parent.display().to_string())
-                })?;
-            }
-            staged_symlink(target, &staged)?;
+            self.staging_area.symlink(relative, target)?;
         } else {
             let open_file = CachedOpenFile::from_node(&self.repo, &node)?;
             VFSFile::stage_file(
@@ -1142,25 +1210,4 @@ fn staged_xattr_value(path: &Path, name: &OsStr) -> RusticResult<Option<Vec<u8>>
 #[cfg(any(windows, target_os = "openbsd"))]
 fn staged_xattr_value(_path: &Path, _name: &OsStr) -> RusticResult<Option<Vec<u8>>> {
     Ok(None)
-}
-
-/// Creates a symlink at `link` pointing to `target`.
-#[cfg(unix)]
-fn staged_symlink(target: &Path, link: &Path) -> RusticResult<()> {
-    std::os::unix::fs::symlink(target, link).map_err(|err| {
-        RusticError::with_source(
-            ErrorKind::InputOutput,
-            "Failed to create staged symlink `{link}`.",
-            err,
-        )
-        .attach_context("path", link.display().to_string())
-    })
-}
-
-#[cfg(not(unix))]
-fn staged_symlink(_target: &Path, _link: &Path) -> RusticResult<()> {
-    Err(RusticError::new(
-        ErrorKind::Unsupported,
-        "Symlinks are not supported on this platform.",
-    ))
 }
