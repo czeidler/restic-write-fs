@@ -319,3 +319,84 @@ fn symlink_and_link_are_committed() -> RusticResult<()> {
     assert_ne!(hardlink.meta.device_id, 0);
     Ok(())
 }
+
+#[test]
+fn mkdir_creates_staged_directory() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    vfs.mkdir(Path::new("/newdir"))?;
+
+    let (_, node_type) = vfs.getattr(Path::new("/newdir"))?;
+    assert_eq!(node_type, NodeType::Dir);
+    assert!(base.path().join("staging/files/newdir").is_dir());
+    assert!(vfs.mkdir(Path::new("/newdir")).is_err());
+    Ok(())
+}
+
+#[test]
+fn rmdir_marks_directory_deleted() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("dir/file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    vfs.rmdir(Path::new("/dir"))?;
+
+    assert!(vfs.getattr(Path::new("/dir")).is_err());
+    assert!(vfs.rmdir(Path::new("/dir")).is_err());
+    assert!(vfs.rmdir(Path::new("/file.txt")).is_err());
+    Ok(())
+}
+
+#[test]
+fn mkdir_and_rmdir_are_committed() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("dir/file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    vfs.mkdir(Path::new("/newdir"))?;
+    vfs.rmdir(Path::new("/dir"))?;
+    let snapshot = vfs.snapshot()?;
+    test.refresh()?;
+
+    let newdir = test
+        .repo
+        .node_from_snapshot_and_path(&snapshot, "newdir")?;
+    assert!(newdir.is_dir());
+    assert!(test
+        .repo
+        .node_from_snapshot_and_path(&snapshot, "dir")
+        .is_err());
+    Ok(())
+}
+
+#[test]
+fn mkdir_then_rmdir_commits() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    vfs.mkdir(Path::new("/newdir"))?;
+    vfs.rmdir(Path::new("/newdir"))?;
+    let snapshot = vfs.snapshot()?;
+    test.refresh()?;
+
+    assert!(test
+        .repo
+        .node_from_snapshot_and_path(&snapshot, "newdir")
+        .is_err());
+    Ok(())
+}

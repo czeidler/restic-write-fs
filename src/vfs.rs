@@ -658,7 +658,81 @@ impl Vfs {
         }
         // Ensure the path exists and is not already deleted.
         self.getattr(path)?;
-        self.staging_area.remove(relative)
+        if self.node_from_path(path).is_err() {
+            self.staging_area.discard(relative)
+        } else {
+            self.staging_area.remove(relative)
+        }
+    }
+
+    /// Create a directory at `path`.
+    ///
+    /// The directory is staged in the staging area and takes effect on the next
+    /// snapshot.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The path of the new directory
+    ///
+    /// # Errors
+    ///
+    /// * If the path is invalid or already exists.
+    /// * If the directory could not be created in the staging area.
+    pub fn mkdir(&self, path: &Path) -> RusticResult<()> {
+        let relative = path.strip_prefix("/").unwrap_or(path);
+        if relative.as_os_str().is_empty() {
+            return Err(RusticError::new(
+                ErrorKind::InvalidInput,
+                "Cannot create the root directory.",
+            )
+            .attach_context("path", path.display().to_string()));
+        }
+        if self.getattr(path).is_ok() {
+            return Err(RusticError::new(
+                ErrorKind::InvalidInput,
+                "Path `{path}` already exists.",
+            )
+            .attach_context("path", path.display().to_string()));
+        }
+        self.staging_area.add_directory(relative)
+    }
+
+    /// Remove a directory from the snapshot.
+    ///
+    /// The removal is staged in the staging area and takes effect on the next
+    /// snapshot. Staged additions of the path are discarded.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The path of the directory to remove
+    ///
+    /// # Errors
+    ///
+    /// * If the path does not exist, is not a directory, or is already marked
+    ///   as deleted.
+    /// * If the deletion marker could not be written.
+    pub fn rmdir(&self, path: &Path) -> RusticResult<()> {
+        let relative = path.strip_prefix("/").unwrap_or(path);
+        if relative.as_os_str().is_empty() {
+            return Err(RusticError::new(
+                ErrorKind::InvalidInput,
+                "Cannot remove the root directory.",
+            )
+            .attach_context("path", path.display().to_string()));
+        }
+        let (_, node_type) = self.getattr(path)?;
+        if !matches!(node_type, NodeType::Dir) {
+            return Err(RusticError::new(
+                ErrorKind::InvalidInput,
+                "Path `{path}` is not a directory.",
+            )
+            .attach_context("path", path.display().to_string()));
+        }
+        if self.node_from_path(path).is_err() {
+            self.staging_area.discard(relative)
+        } else {
+            self.staging_area.remove(relative)
+        }
     }
 
     /// Create a symbolic link at `path` pointing to `target`.

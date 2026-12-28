@@ -206,6 +206,28 @@ impl FilesystemMT for FuseFS {
         Ok(())
     }
 
+    fn mkdir(
+        &self,
+        _req: RequestInfo,
+        parent: &Path,
+        name: &OsStr,
+        _mode: u32,
+    ) -> ResultEntry {
+        let path = parent.join(name);
+        self.vfs.mkdir(&path).map_err(|_| libc::EEXIST)?;
+        let (meta, node_type) = self.vfs.getattr(&path).map_err(|_| libc::ENOENT)?;
+        Ok((
+            Duration::from_secs(1),
+            metadata_to_file_attr(&meta, &node_type, self.now),
+        ))
+    }
+
+    fn rmdir(&self, _req: RequestInfo, parent: &Path, name: &OsStr) -> ResultEmpty {
+        let path = parent.join(name);
+        self.vfs.rmdir(&path).map_err(|_| libc::ENOENT)?;
+        Ok(())
+    }
+
     fn symlink(
         &self,
         _req: RequestInfo,

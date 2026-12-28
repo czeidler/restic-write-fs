@@ -361,6 +361,44 @@ impl SparseStage {
     /// * If the deletion marker could not be written.
     pub fn remove(&self, path: impl AsRef<Path>) -> RusticResult<()> {
         let path = relative_path(path.as_ref())?;
+        self.discard(&path)?;
+
+        let marker = self.deleted_directory().join(&path);
+        if let Some(parent) = marker.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to create staging directory `{parent}`.",
+                    err,
+                )
+                .attach_context("path", parent.display().to_string())
+            })?;
+        }
+        fs::write(&marker, b"").map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to write deletion marker `{marker}`.",
+                err,
+            )
+            .attach_context("path", marker.display().to_string())
+        })
+    }
+
+    /// Discards a staged file or directory without marking it as deleted.
+    ///
+    /// This is used for paths that only exist in the staging area and are not
+    /// part of the base snapshot.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The path within the snapshot to discard
+    ///
+    /// # Errors
+    ///
+    /// * If `path` is not a valid relative snapshot path.
+    /// * If the staged entry could not be removed.
+    pub fn discard(&self, path: impl AsRef<Path>) -> RusticResult<()> {
+        let path = relative_path(path.as_ref())?;
         let staged = self.files_directory().join(&path);
         match fs::symlink_metadata(&staged) {
             Ok(metadata) if metadata.is_dir() => {
@@ -393,26 +431,7 @@ impl SparseStage {
                 .attach_context("path", staged.display().to_string()));
             }
         }
-
-        let marker = self.deleted_directory().join(&path);
-        if let Some(parent) = marker.parent() {
-            fs::create_dir_all(parent).map_err(|err| {
-                RusticError::with_source(
-                    ErrorKind::InputOutput,
-                    "Failed to create staging directory `{parent}`.",
-                    err,
-                )
-                .attach_context("path", parent.display().to_string())
-            })?;
-        }
-        fs::write(&marker, b"").map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::InputOutput,
-                "Failed to write deletion marker `{marker}`.",
-                err,
-            )
-            .attach_context("path", marker.display().to_string())
-        })
+        Ok(())
     }
 
     /// Writes all staged changes into the repository and stores a new snapshot.
