@@ -1,4 +1,4 @@
-use std::{path::PathBuf, process::ExitCode};
+use std::{path::PathBuf, process::ExitCode, sync::mpsc::channel};
 
 use clap::Parser;
 use restic_shared_fs::{
@@ -48,7 +48,7 @@ fn run(cli: Cli) -> RusticResult<()> {
     let vfs = Vfs::from_dir_node(repo, &root, base_dir)?;
 
     let fs = fuse_mt::FuseMT::new(FuseFS::new(vfs, FilePolicy::Read)?, 1);
-    fuse_mt::mount(fs, &cli.mountpoint, &[]).map_err(|err| {
+    let session = fuse_mt::spawn_mount(fs, &cli.mountpoint, &[]).map_err(|err| {
         rustic_core::RusticError::with_source(
             rustic_core::ErrorKind::InputOutput,
             "Failed to mount the repository at `{mountpoint}`.",
@@ -56,6 +56,15 @@ fn run(cli: Cli) -> RusticResult<()> {
         )
         .attach_context("mountpoint", cli.mountpoint.display().to_string())
     })?;
+    let (tx, rx) = channel();
+    ctrlc::set_handler(move || {
+        let _ = tx.send(());
+    })
+    .expect("Error setting Ctrl-C handler");
+    // 3. Block the main thread until the signal arrives
+    rx.recv().expect("Could not receive signal from channel");
+    drop(session);
+
     Ok(())
 }
 

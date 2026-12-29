@@ -9,6 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
+ctrlc = { version = "3.5", features = ["termination"] }
 human_ids = "0.1"
 rustic_backend = { version = "0.8", default-features = false }
 rustic_core = { path = "vendored/rustic_core/crates/core", default-features = false }
