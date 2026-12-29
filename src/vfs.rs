@@ -1,18 +1,17 @@
-use std::{fmt, fs};
+use std::fs;
 
 use std::sync::RwLock;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     path::{Component, Path, PathBuf},
 };
 
 use bytes::Bytes;
-use runtime_format::{FormatArgs, FormatKey, FormatKeyError};
 use rustic_core::jiff::{Timestamp, Unit, Zoned};
 use rustic_core::repofile::{Metadata, Node, NodeType, SnapshotFile, SnapshotSummary};
 use rustic_core::{
-    ErrorKind, IndexedFull, IndexedFullStatus, Open, Repository, RusticError, RusticResult, TreeId,
+    ErrorKind, IndexedFullStatus, Open, Repository, RusticError, RusticResult, TreeId,
 };
 use serde::{Deserialize, Serialize};
 use strum::EnumString;
@@ -20,59 +19,6 @@ use strum::EnumString;
 use crate::cache::Cache;
 use crate::vfs_file::{CachedOpenFile, VFSFile};
 use crate::{SparseStage, merge_branches};
-
-/// A formatted snapshot.
-///
-/// To be formatted with [`runtime_format`].
-///
-/// The following keys are available:
-/// * `id`: the snapshot id
-/// * `long_id`: the snapshot id as a string
-/// * `time`: the snapshot time
-/// * `username`: the snapshot username
-/// * `hostname`: the snapshot hostname
-/// * `label`: the snapshot label
-/// * `tags`: the snapshot tags
-/// * `backup_start`: the snapshot backup start time
-/// * `backup_end`: the snapshot backup end time
-#[derive(Debug)]
-pub(crate) struct FormattedSnapshot<'a> {
-    /// The snapshot file.
-    pub(crate) snap: &'a SnapshotFile,
-    /// The time format to use.
-    pub(crate) time_format: &'a str,
-}
-
-impl FormatKey for FormattedSnapshot<'_> {
-    fn fmt(&self, key: &str, f: &mut fmt::Formatter<'_>) -> Result<(), FormatKeyError> {
-        match key {
-            "id" => write!(f, "{}", self.snap.id),
-            "long_id" => write!(f, "{:?}", self.snap.id),
-            "time" => write!(f, "{}", self.snap.time.strftime(self.time_format)),
-            "username" => write!(f, "{}", self.snap.username),
-            "hostname" => write!(f, "{}", self.snap.hostname),
-            "label" => write!(f, "{}", self.snap.label),
-            "tags" => write!(f, "{}", self.snap.tags),
-            "backup_start" => {
-                if let Some(summary) = &self.snap.summary {
-                    write!(f, "{}", summary.backup_start.strftime(self.time_format))
-                } else {
-                    write!(f, "no_backup_start")
-                }
-            }
-            "backup_end" => {
-                if let Some(summary) = &self.snap.summary {
-                    write!(f, "{}", summary.backup_end.strftime(self.time_format))
-                } else {
-                    write!(f, "no_backup_end")
-                }
-            }
-
-            _ => return Err(FormatKeyError::UnknownKey),
-        }
-        .map_err(FormatKeyError::Fmt)
-    }
-}
 
 /// [`VfsErrorKind`] describes the errors that can be returned from the Virtual File System
 #[derive(thiserror::Error, Debug, displaydoc::Display)]
@@ -86,26 +32,6 @@ pub enum VfsErrorKind {
 }
 
 pub(crate) type VfsResult<T> = Result<T, VfsErrorKind>;
-
-#[derive(Debug, Clone, Copy)]
-/// `IdenticalSnapshot` describes how to handle identical snapshots.
-pub enum IdenticalSnapshot {
-    /// create a link to the previous identical snapshots
-    AsLink,
-    /// make a dir, i.e. don't add special treatment for identical snapshots
-    AsDir,
-}
-
-#[derive(Debug, Clone, Copy)]
-/// `Latest` describes whether a `latest` entry should be added.
-pub enum Latest {
-    /// Add `latest` as directory with identical content as the last snapshot by time.
-    AsDir,
-    /// Add `latest` as symlink
-    AsLink,
-    /// Don't add a `latest` entry
-    No,
-}
 
 #[derive(Debug)]
 /// A potentially virtual tree in the [`Vfs`]
@@ -222,6 +148,73 @@ impl VfsTree {
     }
 }
 
+/// Result of resolving an absolute FUSE path against the virtual tree.
+enum Resolved {
+    /// The path is within `/current`, carrying the path relative to the writable snapshot.
+    Current(PathBuf),
+    /// The path is a repository tree under `/snapshots`.
+    Rustic(TreeId, PathBuf),
+    /// The path is a virtual directory.
+    Virtual,
+    /// The path is a virtual symlink.
+    Link(OsString),
+}
+
+impl Vfs {
+    /// Resolves an absolute FUSE path against the virtual tree.
+    fn resolve(&self, path: &Path) -> RusticResult<Resolved> {
+        let normalized = normalize_path(path);
+        if let Ok(relative) = normalized.strip_prefix("current") {
+            return Ok(Resolved::Current(relative.to_path_buf()));
+        }
+        let tree = self.tree.read().unwrap();
+        match tree.get_path(&normalized) {
+            Ok(VfsPath::RusticPath(tree_id, path)) => {
+                Ok(Resolved::Rustic(*tree_id, path.to_path_buf()))
+            }
+            Ok(VfsPath::VirtualTree(_)) => Ok(Resolved::Virtual),
+            Ok(VfsPath::Link(target)) => Ok(Resolved::Link(target.clone())),
+            Err(err) => Err(RusticError::with_source(
+                ErrorKind::Vfs,
+                "Failed to get tree at given path `{path}`",
+                err,
+            )
+            .attach_context("path", path.display().to_string())
+            .ask_report()),
+        }
+    }
+
+    /// Returns whether `path` is within the writable `/current` tree.
+    fn current_relative(&self, path: &Path) -> Option<PathBuf> {
+        let normalized = normalize_path(path);
+        normalized
+            .strip_prefix("current")
+            .ok()
+            .map(Path::to_path_buf)
+    }
+
+    /// Returns the path relative to `/current`, or an error if `path` is read-only.
+    fn writable_relative(&self, path: &Path) -> RusticResult<PathBuf> {
+        self.current_relative(path).ok_or_else(|| {
+            RusticError::new(
+                ErrorKind::Unsupported,
+                "Path `{path}` is read-only; only `/current` can be modified.",
+            )
+            .attach_context("path", path.display().to_string())
+        })
+    }
+}
+
+/// Normalizes an absolute path, stripping leading slashes.
+fn normalize_path(path: &Path) -> PathBuf {
+    path.components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect()
+}
+
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 #[derive(Debug, Clone, Copy, EnumString, serde::Deserialize, serde::Serialize)]
 //#[strum(ascii_case_insensitive)]
@@ -240,8 +233,8 @@ type IndexedRepo = Repository<IndexedFullStatus>;
 #[derive(Debug)]
 /// A virtual file system which offers repository contents
 pub struct Vfs {
-    /// The root tree
-    tree: VfsTree,
+    /// The root virtual tree containing `/current` and `/snapshots`
+    tree: RwLock<VfsTree>,
 
     repo: IndexedRepo,
     snapshot: RwLock<SnapshotFile>,
@@ -269,16 +262,23 @@ impl Vfs {
     ///
     /// * `node` - The directory [`Node`] to create the [`Vfs`] from
     ///
-    /// # Panics
+    /// # Errors
     ///
     /// * If the node is not a directory
+    /// * If the cache or staging area could not be created
+    /// * If the repository contains no snapshot
     #[must_use]
     pub fn from_dir_node(
         repo: IndexedRepo,
         node: &Node,
         base_dir: impl Into<std::path::PathBuf>,
     ) -> RusticResult<Self> {
-        let tree = VfsTree::RusticTree(node.subtree.unwrap());
+        if !node.is_dir() {
+            return Err(RusticError::new(
+                ErrorKind::InvalidInput,
+                "Node must be a directory.",
+            ));
+        }
 
         let base_dir = base_dir.into();
         let cache = Cache::new(base_dir.join("cache"))?;
@@ -287,9 +287,10 @@ impl Vfs {
         let open_files = RwLock::new(BTreeMap::new());
 
         let snapshot = Self::base_snapshot(&repo, &device_id)?;
+        let tree = Self::build_tree(&repo, &snapshot)?;
 
         Ok(Self {
-            tree,
+            tree: RwLock::new(tree),
             repo,
             snapshot: RwLock::new(snapshot),
             device_id,
@@ -297,6 +298,80 @@ impl Vfs {
             staging_area,
             open_files,
         })
+    }
+
+    /// Builds the virtual root tree with `/current` and `/snapshots`.
+    fn build_tree(repo: &IndexedRepo, snapshot: &SnapshotFile) -> RusticResult<VfsTree> {
+        let mut tree = VfsTree::new();
+        tree.add_tree(Path::new("current"), VfsTree::RusticTree(snapshot.tree))
+            .map_err(|err| {
+                RusticError::with_source(ErrorKind::Vfs, "Failed to add `/current` tree.", err)
+                    .ask_report()
+            })?;
+
+        let mut snapshots = repo.get_all_snapshots()?;
+        if !snapshots.iter().any(|s| s.id == snapshot.id) {
+            snapshots.push(snapshot.clone());
+        }
+        let snapshots_tree = Self::snapshots_tree(&snapshots)?;
+        tree.add_tree(Path::new("snapshots"), snapshots_tree)
+            .map_err(|err| {
+                RusticError::with_source(ErrorKind::Vfs, "Failed to add `/snapshots` tree.", err)
+                    .ask_report()
+            })?;
+        Ok(tree)
+    }
+
+    /// Builds the `/snapshots` subtree containing all given snapshots.
+    fn snapshots_tree(snapshots: &[SnapshotFile]) -> RusticResult<VfsTree> {
+        let mut tree = VfsTree::new();
+        let mut names = BTreeSet::new();
+        let mut sorted = snapshots.to_vec();
+        sorted.sort_by(|a, b| a.time.cmp(&b.time));
+        for snapshot in sorted {
+            let mut name = snapshot_folder_name(&snapshot.time);
+            if !names.insert(name.clone()) {
+                name = format!("{name}-{}", snapshot.id);
+                if !names.insert(name.clone()) {
+                    return Err(RusticError::new(
+                        ErrorKind::InvalidInput,
+                        "Snapshot paths are not unique: `{name}` is used by multiple snapshots.",
+                    )
+                    .attach_context("name", name));
+                }
+            }
+            tree.add_tree(Path::new(&name), VfsTree::RusticTree(snapshot.tree))
+                .map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::Vfs,
+                        "Failed to add snapshot `{name}` to `/snapshots`.",
+                        err,
+                    )
+                    .attach_context("name", name)
+                    .ask_report()
+                })?;
+        }
+        Ok(tree)
+    }
+
+    /// Updates the `/current` and `/snapshots` subtrees after the snapshot changed.
+    fn refresh_snapshots(&self, current: &SnapshotFile) -> RusticResult<()> {
+        let mut snapshots = self.repo.get_all_snapshots()?;
+        if !snapshots.iter().any(|s| s.id == current.id) {
+            snapshots.push(current.clone());
+        }
+        let snapshots_tree = Self::snapshots_tree(&snapshots)?;
+        let mut tree = self.tree.write().unwrap();
+        tree.add_tree(Path::new("current"), VfsTree::RusticTree(current.tree))
+            .map_err(|err| {
+                RusticError::with_source(ErrorKind::Vfs, "Failed to update `/current` tree.", err)
+                    .ask_report()
+            })?;
+        tree.add_tree(Path::new("snapshots"), snapshots_tree)
+            .map_err(|err| {
+                RusticError::with_source(ErrorKind::Vfs, "Failed to update `/snapshots` tree.", err)
+                    .ask_report()
+            })
     }
 
     /// Reads the staging area's id from the manifest, creating it if needed.
@@ -398,9 +473,12 @@ impl Vfs {
             &self.staging_area.files_directory(),
             &frozen_directory,
             &self.cache,
-            &*existing_snapshot,
+            &existing_snapshot,
         )?;
         drop(existing_snapshot);
+
+        *self.snapshot.write().unwrap() = snapshot.clone();
+        self.refresh_snapshots(&snapshot)?;
 
         // Unfreeze the handles. Files without concurrent writes fall back to the
         // freshly committed content, served from the cache.
@@ -475,171 +553,45 @@ impl Vfs {
             .clone();
 
         *existing_snapshot = insert_snapshot.clone();
+        drop(existing_snapshot);
+        self.refresh_snapshots(&insert_snapshot)?;
         Ok(insert_snapshot)
     }
 
-    /// Create a new [`Vfs`] from a list of snapshots.
-    ///
-    /// # Arguments
-    ///
-    /// * `snapshots` - The snapshots to create the [`Vfs`] from
-    /// * `path_template` - The template for the path of the snapshots
-    /// * `time_template` - The template for the time of the snapshots
-    /// * `latest_option` - Whether to add a `latest` entry
-    /// * `id_snap_option` - Whether to add a link to identical snapshots
-    ///
-    /// # Errors
-    ///
-    /// * If the path is not a normal path
-    /// * If the path is a directory in the repository
-    /*
-        #[allow(clippy::too_many_lines)]
-        pub fn from_snapshots(
-            mut snapshots: Vec<SnapshotFile>,
-            path_template: &str,
-            time_template: &str,
-            latest_option: Latest,
-            id_snap_option: IdenticalSnapshot,
-        ) -> RusticResult<Self> {
-            snapshots.sort_unstable();
-            let mut tree = VfsTree::new();
-
-            // to handle identical trees
-            let mut last_parent = None;
-            let mut last_name = None;
-            let mut last_tree = TreeId::default();
-
-            // to handle "latest" entries
-            let mut dirs_for_link = BTreeMap::new();
-            let mut dirs_for_snap = BTreeMap::new();
-
-            for snap in snapshots {
-                let path = FormatArgs::new(
-                    path_template,
-                    &FormattedSnapshot {
-                        snap: &snap,
-                        time_format: time_template,
-                    },
-                )
-                .to_string();
-                let path = Path::new(&path);
-                let filename = path.file_name().map(OsStr::to_os_string);
-                let parent_path = path.parent().map(Path::to_path_buf);
-
-                // Save paths for latest entries, if requested
-                if matches!(latest_option, Latest::AsLink) {
-                    _ = dirs_for_link.insert(parent_path.clone(), filename.clone());
-                }
-                if matches!(latest_option, Latest::AsDir) {
-                    _ = dirs_for_snap.insert(parent_path.clone(), snap.tree);
-                }
-
-                // Create the entry, potentially as symlink if requested
-                if last_parent != parent_path || last_name != filename {
-                    if matches!(id_snap_option, IdenticalSnapshot::AsLink)
-                        && last_parent == parent_path
-                        && last_tree == snap.tree
-                    {
-                        if let Some(name) = last_name {
-                            tree.add_tree(path, VfsTree::Link(name.clone()))
-                                .map_err(|err| {
-                                    RusticError::with_source(
-                                        ErrorKind::Vfs,
-                                        "Failed to add a link `{name}` to root tree at `{path}`",
-                                        err,
-                                    )
-                                    .attach_context("path", path.display().to_string())
-                                    .attach_context("name", name.to_string_lossy())
-                                    .ask_report()
-                                })?;
-                        }
-                    } else {
-                        tree.add_tree(path, VfsTree::RusticTree(snap.tree))
-                            .map_err(|err| {
-                                RusticError::with_source(
-                                    ErrorKind::Vfs,
-                                    "Failed to add repository tree `{tree_id}` to root tree at `{path}`",
-                                    err,
-                                )
-                                .attach_context("path", path.display().to_string())
-                                .attach_context("tree_id", snap.tree.to_string())
-                                .ask_report()
-                            })?;
-                    }
-                }
-                last_parent = parent_path;
-                last_name = filename;
-                last_tree = snap.tree;
-            }
-
-            // Add latest entries if requested
-            match latest_option {
-                Latest::No => {}
-                Latest::AsLink => {
-                    for (path, target) in dirs_for_link {
-                        if let (Some(mut path), Some(target)) = (path, target) {
-                            path.push("latest");
-                            tree.add_tree(&path, VfsTree::Link(target.clone()))
-                                .map_err(|err| {
-                                    RusticError::with_source(
-                                        ErrorKind::Vfs,
-                                        "Failed to link latest `{target}` entry to root tree at `{path}`",
-                                        err,
-                                    )
-                                    .attach_context("path", path.display().to_string())
-                                    .attach_context("target", target.to_string_lossy())
-                                    .attach_context("latest", "link")
-                                    .ask_report()
-                                })?;
-                        }
-                    }
-                }
-                Latest::AsDir => {
-                    for (path, subtree) in dirs_for_snap {
-                        if let Some(mut path) = path {
-                            path.push("latest");
-                            tree.add_tree(&path, VfsTree::RusticTree(subtree))
-                                .map_err(|err| {
-                                    RusticError::with_source(
-                                        ErrorKind::Vfs,
-                                        "Failed to add latest subtree id `{id}` to root tree at `{path}`",
-                                        err,
-                                    )
-                                    .attach_context("path", path.display().to_string())
-                                    .attach_context("tree_id", subtree.to_string())
-                                    .attach_context("latest", "dir")
-                                    .ask_report()
-                                })?;
-                        }
-                    }
-                }
-            }
-            Ok(Self { tree })
-        }
-    */
-
     pub fn open(&self, path: &Path) -> RusticResult<Option<u64>> {
-        let relative = path.strip_prefix("/").unwrap_or(path);
-        if self.staging_area.is_deleted(relative) {
-            return Ok(None);
-        }
-        let file = if let Some(staged) = self.staged_path(path)? {
-            let metadata = fs::symlink_metadata(&staged).map_err(|err| {
-                RusticError::with_source(
-                    ErrorKind::InputOutput,
-                    "Failed to read metadata of staged path `{staged}`.",
-                    err,
-                )
-                .attach_context("path", staged.display().to_string())
-            })?;
-            if !metadata.is_file() {
+        let normalized = normalize_path(path);
+        let current = self.current_relative(path);
+        let file = if let Some(relative) = current {
+            if self.staging_area.is_deleted(&relative) {
                 return Ok(None);
             }
-            let handle = self.staging_area.open_file(relative)?;
-            VFSFile::from_staged_file(relative, handle)
+            if let Some(staged) = self.staged_path(path)? {
+                let metadata = fs::symlink_metadata(&staged).map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to read metadata of staged path `{staged}`.",
+                        err,
+                    )
+                    .attach_context("path", staged.display().to_string())
+                })?;
+                if !metadata.is_file() {
+                    return Ok(None);
+                }
+                let handle = self.staging_area.open_file(&relative)?;
+                VFSFile::from_staged_file(relative, handle)
+            } else {
+                let node = self.node_from_path(path)?;
+                if !node.is_file() {
+                    return Ok(None);
+                }
+                VFSFile::new(&self.repo, relative, &node)?
+            }
         } else {
             let node = self.node_from_path(path)?;
-            VFSFile::new(&self.repo, relative, &node)?
+            if !node.is_file() {
+                return Ok(None);
+            }
+            VFSFile::new(&self.repo, &normalized, &node)?.with_writable(false)
         };
         let fh = {
             let mut open_files = self.open_files.write().unwrap();
@@ -661,10 +613,11 @@ impl Vfs {
     ///
     /// # Errors
     ///
-    /// * If the path does not exist or is already marked as deleted.
+    /// * If the path is not within `/current`, does not exist, or is already
+    ///   marked as deleted.
     /// * If the deletion marker could not be written.
     pub fn unlink(&self, path: &Path) -> RusticResult<()> {
-        let relative = path.strip_prefix("/").unwrap_or(path);
+        let relative = self.writable_relative(path)?;
         if relative.as_os_str().is_empty() {
             return Err(RusticError::new(
                 ErrorKind::InvalidInput,
@@ -692,10 +645,10 @@ impl Vfs {
     ///
     /// # Errors
     ///
-    /// * If the path is invalid or already exists.
+    /// * If the path is not within `/current`, is invalid, or already exists.
     /// * If the directory could not be created in the staging area.
     pub fn mkdir(&self, path: &Path) -> RusticResult<()> {
-        let relative = path.strip_prefix("/").unwrap_or(path);
+        let relative = self.writable_relative(path)?;
         if relative.as_os_str().is_empty() {
             return Err(RusticError::new(
                 ErrorKind::InvalidInput,
@@ -704,11 +657,10 @@ impl Vfs {
             .attach_context("path", path.display().to_string()));
         }
         if self.getattr(path).is_ok() {
-            return Err(RusticError::new(
-                ErrorKind::InvalidInput,
-                "Path `{path}` already exists.",
-            )
-            .attach_context("path", path.display().to_string()));
+            return Err(
+                RusticError::new(ErrorKind::InvalidInput, "Path `{path}` already exists.")
+                    .attach_context("path", path.display().to_string()),
+            );
         }
         self.staging_area.add_directory(relative)
     }
@@ -724,11 +676,11 @@ impl Vfs {
     ///
     /// # Errors
     ///
-    /// * If the path does not exist, is not a directory, or is already marked
-    ///   as deleted.
+    /// * If the path is not within `/current`, does not exist, is not a
+    ///   directory, or is already marked as deleted.
     /// * If the deletion marker could not be written.
     pub fn rmdir(&self, path: &Path) -> RusticResult<()> {
-        let relative = path.strip_prefix("/").unwrap_or(path);
+        let relative = self.writable_relative(path)?;
         if relative.as_os_str().is_empty() {
             return Err(RusticError::new(
                 ErrorKind::InvalidInput,
@@ -763,10 +715,10 @@ impl Vfs {
     ///
     /// # Errors
     ///
-    /// * If the path is invalid or already exists.
+    /// * If the path is not within `/current`, is invalid, or already exists.
     /// * If the symlink could not be created in the staging area.
     pub fn symlink(&self, path: &Path, target: &Path) -> RusticResult<()> {
-        let relative = path.strip_prefix("/").unwrap_or(path);
+        let relative = self.writable_relative(path)?;
         if relative.as_os_str().is_empty() {
             return Err(RusticError::new(
                 ErrorKind::InvalidInput,
@@ -775,11 +727,10 @@ impl Vfs {
             .attach_context("path", path.display().to_string()));
         }
         if self.getattr(path).is_ok() {
-            return Err(RusticError::new(
-                ErrorKind::InvalidInput,
-                "Path `{path}` already exists.",
-            )
-            .attach_context("path", path.display().to_string()));
+            return Err(
+                RusticError::new(ErrorKind::InvalidInput, "Path `{path}` already exists.")
+                    .attach_context("path", path.display().to_string()),
+            );
         }
         self.staging_area.symlink(relative, target)
     }
@@ -796,13 +747,14 @@ impl Vfs {
     ///
     /// # Errors
     ///
-    /// * If either path is invalid or `new_path` already exists.
+    /// * If either path is not within `/current` or invalid, or `new_path`
+    ///   already exists.
     /// * If `path` is not a regular file.
     /// * If the hard link could not be created in the staging area.
     pub fn link(&self, path: &Path, new_path: &Path) -> RusticResult<()> {
-        let relative = path.strip_prefix("/").unwrap_or(path);
-        let new_relative = new_path.strip_prefix("/").unwrap_or(new_path);
-        if new_relative.as_os_str().is_empty() {
+        let relative = self.writable_relative(path)?;
+        let new_relative = self.writable_relative(new_path)?;
+        if relative.as_os_str().is_empty() || new_relative.as_os_str().is_empty() {
             return Err(RusticError::new(
                 ErrorKind::InvalidInput,
                 "Cannot create a hard link at the root directory.",
@@ -832,6 +784,16 @@ impl Vfs {
 
     pub fn release(&self, fh: u64) {
         _ = self.open_files.write().unwrap().remove(&fh);
+    }
+
+    /// Whether the open file handle can be written to.
+    #[must_use]
+    pub fn is_writable(&self, fh: u64) -> bool {
+        self.open_files
+            .read()
+            .unwrap()
+            .get(&fh)
+            .is_some_and(VFSFile::is_writable)
     }
 
     pub fn read(&self, fh: u64, offset: usize, size: usize) -> RusticResult<Option<Bytes>> {
@@ -961,7 +923,7 @@ impl Vfs {
     /// * If the path could not be staged.
     /// * If the extended attribute could not be set.
     pub fn setxattr(&self, path: &Path, name: &OsStr, value: &[u8]) -> RusticResult<()> {
-        let relative = path.strip_prefix("/").unwrap_or(path);
+        let relative = self.writable_relative(path)?;
         if relative.as_os_str().is_empty() {
             return Err(RusticError::new(
                 ErrorKind::InvalidInput,
@@ -972,31 +934,31 @@ impl Vfs {
         if self.staged_path(path)?.is_none() {
             self.stage_path(path)?;
         }
-        self.staging_area.setxattr(relative, name, value)
+        self.staging_area.setxattr(&relative, name, value)
     }
 
     /// Copies the repository contents of `path` into the staging area.
     fn stage_path(&self, path: &Path) -> RusticResult<()> {
-        let relative = path.strip_prefix("/").unwrap_or(path);
+        let relative = self.writable_relative(path)?;
         let node = self.node_from_path(path)?;
         if node.is_dir() {
-            self.staging_area.add_directory(relative)?;
+            self.staging_area.add_directory(&relative)?;
         } else if node.is_symlink() {
             let target = node.node_type.to_link();
-            self.staging_area.symlink(relative, target)?;
+            self.staging_area.symlink(&relative, target)?;
         } else {
             let open_file = CachedOpenFile::from_node(&self.repo, &node)?;
             VFSFile::stage_file(
                 &self.repo,
                 &self.cache,
                 &self.staging_area,
-                relative,
+                &relative,
                 &open_file,
             )?;
         }
         for attr in &node.meta.extended_attributes {
             self.staging_area.setxattr(
-                relative,
+                &relative,
                 OsStr::new(&attr.name),
                 attr.value.as_deref().unwrap_or_default(),
             )?;
@@ -1044,18 +1006,20 @@ impl Vfs {
     /// Returns `Ok(None)` if the path is not staged. Returns an error if the
     /// path is marked as deleted in the staging area.
     fn staged_path(&self, path: &Path) -> RusticResult<Option<PathBuf>> {
-        let relative = path.strip_prefix("/").unwrap_or(path);
+        let Some(relative) = self.current_relative(path) else {
+            return Ok(None);
+        };
         if relative.as_os_str().is_empty() {
             return Ok(None);
         }
-        if self.staging_area.is_deleted(relative) {
+        if self.staging_area.is_deleted(&relative) {
             return Err(RusticError::new(
                 ErrorKind::Vfs,
                 "Path `{path}` is marked as deleted in the staging area.",
             )
             .attach_context("path", path.display().to_string()));
         }
-        let staged = self.staging_area.staged_path(relative)?;
+        let staged = self.staging_area.staged_path(&relative)?;
         match fs::symlink_metadata(&staged) {
             Ok(_) => Ok(Some(staged)),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -1086,26 +1050,22 @@ impl Vfs {
     /// [`Tree`]: crate::repofile::Tree
     pub fn node_from_path(&self, path: &Path) -> RusticResult<Node> {
         let meta = Metadata::default();
-        match self.tree.get_path(path).map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::Vfs,
-                "Failed to get tree at given path `{path}`",
-                err,
-            )
-            .attach_context("path", path.display().to_string())
-            .ask_report()
-        })? {
-            VfsPath::RusticPath(tree_id, path) => Ok(self.repo.node_from_path(*tree_id, &path)?),
-            VfsPath::VirtualTree(_) => Ok(Node {
+        match self.resolve(path)? {
+            Resolved::Current(relative) => {
+                let tree_id = self.snapshot.read().unwrap().tree;
+                Ok(self.repo.node_from_path(tree_id, &relative)?)
+            }
+            Resolved::Rustic(tree_id, path) => Ok(self.repo.node_from_path(tree_id, &path)?),
+            Resolved::Virtual => Ok(Node {
                 name: String::new(),
                 node_type: NodeType::Dir,
                 meta,
                 content: None,
                 subtree: None,
             }),
-            VfsPath::Link(target) => Ok(Node {
+            Resolved::Link(target) => Ok(Node {
                 name: String::new(),
-                node_type: NodeType::from_link(Path::new(target)),
+                node_type: NodeType::from_link(Path::new(&target)),
                 meta,
                 content: None,
                 subtree: None,
@@ -1131,11 +1091,15 @@ impl Vfs {
     ///
     /// The list of [`Node`]s at the specified path
     pub fn dir_entries_from_path(&self, path: &Path) -> RusticResult<Vec<Node>> {
-        let relative = path.strip_prefix("/").unwrap_or(path);
-        let staged_dir = if relative.as_os_str().is_empty() {
-            Some(self.staging_area.files_directory())
+        let relative = self.current_relative(path);
+        let staged_dir = if let Some(relative) = &relative {
+            if relative.as_os_str().is_empty() {
+                Some(self.staging_area.files_directory())
+            } else {
+                self.staged_path(path)?
+            }
         } else {
-            self.staged_path(path)?
+            None
         };
         let staged_is_dir = match &staged_dir {
             Some(dir) => fs::symlink_metadata(dir)
@@ -1153,18 +1117,11 @@ impl Vfs {
 
         let mut entries: BTreeMap<OsString, Node> = BTreeMap::new();
         let base = (|| -> RusticResult<()> {
-            let path = self.tree.get_path(path).map_err(|err| {
-                RusticError::with_source(
-                    ErrorKind::Vfs,
-                    "Failed to get tree at given path `{path}`",
-                    err,
-                )
-                .attach_context("path", path.display().to_string())
-                .ask_report()
-            })?;
-            match path {
-                VfsPath::RusticPath(tree_id, path) => {
-                    let node = self.repo.node_from_path(*tree_id, &path)?;
+            let resolved = self.resolve(path)?;
+            match resolved {
+                Resolved::Current(relative) => {
+                    let tree_id = self.snapshot.read().unwrap().tree;
+                    let node = self.repo.node_from_path(tree_id, &relative)?;
                     if node.is_dir() {
                         let tree = self.repo.get_tree(&node.subtree.unwrap())?;
                         for node in tree.nodes {
@@ -1173,24 +1130,38 @@ impl Vfs {
                     }
                     Ok(())
                 }
-                VfsPath::VirtualTree(virtual_tree) => {
-                    for (name, tree) in virtual_tree {
-                        let node_type = match tree {
-                            VfsTree::Link(target) => NodeType::from_link(Path::new(target)),
-                            _ => NodeType::Dir,
-                        };
-                        entries.insert(
-                            name.clone(),
-                            Node::new_node(name, node_type, Metadata::default()),
-                        );
+                Resolved::Rustic(tree_id, path) => {
+                    let node = self.repo.node_from_path(tree_id, &path)?;
+                    if node.is_dir() {
+                        let tree = self.repo.get_tree(&node.subtree.unwrap())?;
+                        for node in tree.nodes {
+                            entries.insert(node.name().to_os_string(), node);
+                        }
                     }
                     Ok(())
                 }
-                VfsPath::Link(str) => Err(RusticError::new(
+                Resolved::Virtual => {
+                    let tree = self.tree.read().unwrap();
+                    let normalized = normalize_path(path);
+                    if let Ok(VfsPath::VirtualTree(virtual_tree)) = tree.get_path(&normalized) {
+                        for (name, tree) in virtual_tree {
+                            let node_type = match tree {
+                                VfsTree::Link(target) => NodeType::from_link(Path::new(target)),
+                                _ => NodeType::Dir,
+                            };
+                            entries.insert(
+                                name.clone(),
+                                Node::new_node(name, node_type, Metadata::default()),
+                            );
+                        }
+                    }
+                    Ok(())
+                }
+                Resolved::Link(target) => Err(RusticError::new(
                     ErrorKind::Vfs,
                     "No directory entries for symlink `{symlink}` found. Is the path valid unicode?",
                 )
-                .attach_context("symlink", str.to_string_lossy().to_string())),
+                .attach_context("symlink", target.to_string_lossy().to_string())),
             }
         })();
 
@@ -1200,18 +1171,18 @@ impl Vfs {
             return Err(err);
         }
 
-        let deleted_dir = self.staging_area.deleted_directory().join(relative);
-        if let Ok(read_dir) = fs::read_dir(&deleted_dir) {
-            for entry in read_dir.flatten() {
-                if entry.path().is_file() {
-                    entries.remove(&entry.file_name());
+        if let Some(relative) = &relative {
+            let deleted_dir = self.staging_area.deleted_directory().join(relative);
+            if let Ok(read_dir) = fs::read_dir(&deleted_dir) {
+                for entry in read_dir.flatten() {
+                    if entry.path().is_file() {
+                        entries.remove(&entry.file_name());
+                    }
                 }
             }
         }
 
-        if staged_is_dir
-            && let Some(staged_dir) = staged_dir
-        {
+        if staged_is_dir && let Some(staged_dir) = staged_dir {
             let read_dir = fs::read_dir(&staged_dir).map_err(|err| {
                 RusticError::with_source(
                     ErrorKind::InputOutput,
@@ -1246,6 +1217,11 @@ impl Vfs {
 
         Ok(entries.into_values().collect())
     }
+}
+
+/// Formats the snapshot time into a folder name below `/snapshots`.
+fn snapshot_folder_name(time: &Zoned) -> String {
+    time.strftime("%Y-%m-%d_%H-%M-%S").to_string()
 }
 
 /// Maps local file system metadata of a staged path to [`Metadata`] and [`NodeType`].

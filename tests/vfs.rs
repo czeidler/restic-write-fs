@@ -101,7 +101,7 @@ fn getattr_returns_repository_metadata() -> RusticResult<()> {
     let base = tempfile::tempdir().unwrap();
     let vfs = vfs_for(&test, base.path())?;
 
-    let (meta, node_type) = vfs.getattr(Path::new("/file.txt"))?;
+    let (meta, node_type) = vfs.getattr(Path::new("/current/file.txt"))?;
     assert_eq!(node_type, NodeType::File);
     assert_eq!(meta.size, "original".len() as u64);
 
@@ -122,15 +122,17 @@ fn getattr_prefers_staged_file() -> RusticResult<()> {
 
     // Stage the file via setxattr, then write new contents through the VFS.
     vfs.setxattr(
-        Path::new("/file.txt"),
+        Path::new("/current/file.txt"),
         std::ffi::OsStr::new("user.stage"),
         b"",
     )?;
-    let fh = vfs.open(Path::new("/file.txt"))?.expect("file handle");
+    let fh = vfs
+        .open(Path::new("/current/file.txt"))?
+        .expect("file handle");
     vfs.write(fh, 0, b"much longer staged contents".to_vec())?
         .expect("written bytes");
 
-    let (meta, node_type) = vfs.getattr(Path::new("/file.txt"))?;
+    let (meta, node_type) = vfs.getattr(Path::new("/current/file.txt"))?;
     assert_eq!(node_type, NodeType::File);
     assert_eq!(meta.size, "much longer staged contents".len() as u64);
     Ok(())
@@ -145,9 +147,9 @@ fn getattr_rejects_deleted_path() -> RusticResult<()> {
     let base = tempfile::tempdir().unwrap();
     let vfs = vfs_for(&test, base.path())?;
 
-    vfs.unlink(Path::new("/file.txt"))?;
+    vfs.unlink(Path::new("/current/file.txt"))?;
 
-    assert!(vfs.getattr(Path::new("/file.txt")).is_err());
+    assert!(vfs.getattr(Path::new("/current/file.txt")).is_err());
     Ok(())
 }
 
@@ -162,19 +164,25 @@ fn xattr_prefers_staged_file() -> RusticResult<()> {
     let vfs = vfs_for(&test, base.path())?;
 
     vfs.setxattr(
-        Path::new("/file.txt"),
+        Path::new("/current/file.txt"),
         std::ffi::OsStr::new("user.test"),
         b"value",
     )?;
 
-    let names = vfs.listxattr(Path::new("/file.txt"))?;
+    let names = vfs.listxattr(Path::new("/current/file.txt"))?;
     assert!(names.contains(&"user.test".to_string()));
     assert_eq!(
-        vfs.getxattr(Path::new("/file.txt"), std::ffi::OsStr::new("user.test"))?,
+        vfs.getxattr(
+            Path::new("/current/file.txt"),
+            std::ffi::OsStr::new("user.test")
+        )?,
         Some(b"value".to_vec())
     );
     assert_eq!(
-        vfs.getxattr(Path::new("/file.txt"), std::ffi::OsStr::new("user.missing"))?,
+        vfs.getxattr(
+            Path::new("/current/file.txt"),
+            std::ffi::OsStr::new("user.missing")
+        )?,
         None
     );
     Ok(())
@@ -194,8 +202,8 @@ fn readlink_prefers_staged_symlink() -> RusticResult<()> {
     fs::create_dir_all(staged.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink("target", &staged).unwrap();
 
-    assert_eq!(vfs.readlink(Path::new("/link"))?, "target");
-    assert!(vfs.readlink(Path::new("/file.txt")).is_err());
+    assert_eq!(vfs.readlink(Path::new("/current/link"))?, "target");
+    assert!(vfs.readlink(Path::new("/current/file.txt")).is_err());
     Ok(())
 }
 
@@ -210,12 +218,15 @@ fn setxattr_stages_repository_file() -> RusticResult<()> {
     let vfs = vfs_for(&test, base.path())?;
 
     vfs.setxattr(
-        Path::new("/file.txt"),
+        Path::new("/current/file.txt"),
         std::ffi::OsStr::new("user.test"),
         b"value",
     )?;
     assert_eq!(
-        vfs.getxattr(Path::new("/file.txt"), std::ffi::OsStr::new("user.test"))?,
+        vfs.getxattr(
+            Path::new("/current/file.txt"),
+            std::ffi::OsStr::new("user.test")
+        )?,
         Some(b"value".to_vec())
     );
     Ok(())
@@ -232,7 +243,7 @@ fn setxattr_is_committed() -> RusticResult<()> {
     let vfs = vfs_for(&test, base.path())?;
 
     vfs.setxattr(
-        Path::new("/file.txt"),
+        Path::new("/current/file.txt"),
         std::ffi::OsStr::new("user.test"),
         b"value",
     )?;
@@ -262,12 +273,15 @@ fn symlink_creates_staged_symlink() -> RusticResult<()> {
     let base = tempfile::tempdir().unwrap();
     let vfs = vfs_for(&test, base.path())?;
 
-    vfs.symlink(Path::new("/link"), Path::new("file.txt"))?;
+    vfs.symlink(Path::new("/current/link"), Path::new("file.txt"))?;
 
-    assert_eq!(vfs.readlink(Path::new("/link"))?, "file.txt");
-    let (_, node_type) = vfs.getattr(Path::new("/link"))?;
+    assert_eq!(vfs.readlink(Path::new("/current/link"))?, "file.txt");
+    let (_, node_type) = vfs.getattr(Path::new("/current/link"))?;
     assert!(matches!(node_type, NodeType::Symlink { .. }));
-    assert!(vfs.symlink(Path::new("/link"), Path::new("other")).is_err());
+    assert!(
+        vfs.symlink(Path::new("/current/link"), Path::new("other"))
+            .is_err()
+    );
     Ok(())
 }
 
@@ -281,13 +295,25 @@ fn link_creates_staged_hard_link() -> RusticResult<()> {
     let base = tempfile::tempdir().unwrap();
     let vfs = vfs_for(&test, base.path())?;
 
-    vfs.link(Path::new("/file.txt"), Path::new("/hardlink.txt"))?;
+    vfs.link(
+        Path::new("/current/file.txt"),
+        Path::new("/current/hardlink.txt"),
+    )?;
 
-    let (meta, node_type) = vfs.getattr(Path::new("/hardlink.txt"))?;
+    let (meta, node_type) = vfs.getattr(Path::new("/current/hardlink.txt"))?;
     assert_eq!(node_type, NodeType::File);
     assert_eq!(meta.size, "original".len() as u64);
-    assert!(vfs.link(Path::new("/file.txt"), Path::new("/hardlink.txt")).is_err());
-    assert!(vfs.link(Path::new("/missing"), Path::new("/other")).is_err());
+    assert!(
+        vfs.link(
+            Path::new("/current/file.txt"),
+            Path::new("/current/hardlink.txt")
+        )
+        .is_err()
+    );
+    assert!(
+        vfs.link(Path::new("/current/missing"), Path::new("/current/other"))
+            .is_err()
+    );
     Ok(())
 }
 
@@ -301,8 +327,11 @@ fn symlink_and_link_are_committed() -> RusticResult<()> {
     let base = tempfile::tempdir().unwrap();
     let vfs = vfs_for(&test, base.path())?;
 
-    vfs.symlink(Path::new("/link"), Path::new("file.txt"))?;
-    vfs.link(Path::new("/file.txt"), Path::new("/hardlink.txt"))?;
+    vfs.symlink(Path::new("/current/link"), Path::new("file.txt"))?;
+    vfs.link(
+        Path::new("/current/file.txt"),
+        Path::new("/current/hardlink.txt"),
+    )?;
     let snapshot = vfs.snapshot()?;
     test.refresh()?;
 
@@ -329,12 +358,12 @@ fn mkdir_creates_staged_directory() -> RusticResult<()> {
     let base = tempfile::tempdir().unwrap();
     let vfs = vfs_for(&test, base.path())?;
 
-    vfs.mkdir(Path::new("/newdir"))?;
+    vfs.mkdir(Path::new("/current/newdir"))?;
 
-    let (_, node_type) = vfs.getattr(Path::new("/newdir"))?;
+    let (_, node_type) = vfs.getattr(Path::new("/current/newdir"))?;
     assert_eq!(node_type, NodeType::Dir);
     assert!(base.path().join("staging/files/newdir").is_dir());
-    assert!(vfs.mkdir(Path::new("/newdir")).is_err());
+    assert!(vfs.mkdir(Path::new("/current/newdir")).is_err());
     Ok(())
 }
 
@@ -347,11 +376,11 @@ fn rmdir_marks_directory_deleted() -> RusticResult<()> {
     let base = tempfile::tempdir().unwrap();
     let vfs = vfs_for(&test, base.path())?;
 
-    vfs.rmdir(Path::new("/dir"))?;
+    vfs.rmdir(Path::new("/current/dir"))?;
 
-    assert!(vfs.getattr(Path::new("/dir")).is_err());
-    assert!(vfs.rmdir(Path::new("/dir")).is_err());
-    assert!(vfs.rmdir(Path::new("/file.txt")).is_err());
+    assert!(vfs.getattr(Path::new("/current/dir")).is_err());
+    assert!(vfs.rmdir(Path::new("/current/dir")).is_err());
+    assert!(vfs.rmdir(Path::new("/current/file.txt")).is_err());
     Ok(())
 }
 
@@ -364,19 +393,18 @@ fn mkdir_and_rmdir_are_committed() -> RusticResult<()> {
     let base = tempfile::tempdir().unwrap();
     let vfs = vfs_for(&test, base.path())?;
 
-    vfs.mkdir(Path::new("/newdir"))?;
-    vfs.rmdir(Path::new("/dir"))?;
+    vfs.mkdir(Path::new("/current/newdir"))?;
+    vfs.rmdir(Path::new("/current/dir"))?;
     let snapshot = vfs.snapshot()?;
     test.refresh()?;
 
-    let newdir = test
-        .repo
-        .node_from_snapshot_and_path(&snapshot, "newdir")?;
+    let newdir = test.repo.node_from_snapshot_and_path(&snapshot, "newdir")?;
     assert!(newdir.is_dir());
-    assert!(test
-        .repo
-        .node_from_snapshot_and_path(&snapshot, "dir")
-        .is_err());
+    assert!(
+        test.repo
+            .node_from_snapshot_and_path(&snapshot, "dir")
+            .is_err()
+    );
     Ok(())
 }
 
@@ -389,15 +417,16 @@ fn mkdir_then_rmdir_commits() -> RusticResult<()> {
     let base = tempfile::tempdir().unwrap();
     let vfs = vfs_for(&test, base.path())?;
 
-    vfs.mkdir(Path::new("/newdir"))?;
-    vfs.rmdir(Path::new("/newdir"))?;
+    vfs.mkdir(Path::new("/current/newdir"))?;
+    vfs.rmdir(Path::new("/current/newdir"))?;
     let snapshot = vfs.snapshot()?;
     test.refresh()?;
 
-    assert!(test
-        .repo
-        .node_from_snapshot_and_path(&snapshot, "newdir")
-        .is_err());
+    assert!(
+        test.repo
+            .node_from_snapshot_and_path(&snapshot, "newdir")
+            .is_err()
+    );
     Ok(())
 }
 
@@ -412,12 +441,12 @@ fn readdir_merges_staging_area() -> RusticResult<()> {
     let base = tempfile::tempdir().unwrap();
     let vfs = vfs_for(&test, base.path())?;
 
-    vfs.mkdir(Path::new("/newdir"))?;
-    vfs.unlink(Path::new("/dir/remove.txt"))?;
-    vfs.symlink(Path::new("/link"), Path::new("file.txt"))?;
+    vfs.mkdir(Path::new("/current/newdir"))?;
+    vfs.unlink(Path::new("/current/dir/remove.txt"))?;
+    vfs.symlink(Path::new("/current/link"), Path::new("file.txt"))?;
 
     let root: Vec<_> = vfs
-        .dir_entries_from_path(Path::new("/"))?
+        .dir_entries_from_path(Path::new("/current"))?
         .into_iter()
         .map(|node| node.name().into_owned())
         .collect();
@@ -427,13 +456,13 @@ fn readdir_merges_staging_area() -> RusticResult<()> {
     assert!(root.contains(&std::ffi::OsString::from("link")));
 
     let dir: Vec<_> = vfs
-        .dir_entries_from_path(Path::new("/dir"))?
+        .dir_entries_from_path(Path::new("/current/dir"))?
         .into_iter()
         .map(|node| node.name().into_owned())
         .collect();
     assert_eq!(dir, [std::ffi::OsString::from("keep.txt")]);
 
-    let newdir = vfs.dir_entries_from_path(Path::new("/newdir"))?;
+    let newdir = vfs.dir_entries_from_path(Path::new("/current/newdir"))?;
     assert!(newdir.is_empty());
     Ok(())
 }
@@ -449,24 +478,135 @@ fn open_uses_staged_file() -> RusticResult<()> {
 
     // Stage the file and modify it through the VFS.
     vfs.setxattr(
-        Path::new("/file.txt"),
+        Path::new("/current/file.txt"),
         std::ffi::OsStr::new("user.stage"),
         b"",
     )?;
-    let fh = vfs.open(Path::new("/file.txt"))?.expect("file handle");
+    let fh = vfs
+        .open(Path::new("/current/file.txt"))?
+        .expect("file handle");
     vfs.write(fh, 0, b"updated!".to_vec())?.expect("written");
     vfs.release(fh);
 
     // Opening again must serve the staged contents, not the repository version.
-    let fh = vfs.open(Path::new("/file.txt"))?.expect("file handle");
+    let fh = vfs
+        .open(Path::new("/current/file.txt"))?
+        .expect("file handle");
     let data = vfs.read(fh, 0, 64)?.expect("read data");
     assert_eq!(&data[..], b"updated!");
     vfs.release(fh);
 
     // A file that only exists in the staging area can be opened as well.
-    vfs.link(Path::new("/file.txt"), Path::new("/hardlink"))?;
-    let fh = vfs.open(Path::new("/hardlink"))?.expect("file handle");
+    vfs.link(
+        Path::new("/current/file.txt"),
+        Path::new("/current/hardlink"),
+    )?;
+    let fh = vfs
+        .open(Path::new("/current/hardlink"))?
+        .expect("file handle");
     let data = vfs.read(fh, 0, 64)?.expect("read data");
     assert_eq!(&data[..], b"updated!");
+    Ok(())
+}
+
+#[test]
+fn virtual_trees_expose_current_and_snapshots() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    let root: Vec<_> = vfs
+        .dir_entries_from_path(Path::new("/"))?
+        .into_iter()
+        .map(|node| node.name().into_owned())
+        .collect();
+    assert!(root.contains(&std::ffi::OsString::from("current")));
+    assert!(root.contains(&std::ffi::OsString::from("snapshots")));
+
+    let (_, node_type) = vfs.getattr(Path::new("/current/file.txt"))?;
+    assert_eq!(node_type, NodeType::File);
+
+    assert!(vfs.getattr(Path::new("/snapshots/does-not-exist")).is_err());
+
+    let snapshots: Vec<_> = vfs
+        .dir_entries_from_path(Path::new("/snapshots"))?
+        .into_iter()
+        .map(|node| node.name().into_owned())
+        .collect();
+    assert_eq!(snapshots.len(), 1);
+    let snapshot_name = snapshots[0].clone();
+    let snapshot_root = Path::new("/snapshots").join(&snapshot_name);
+    assert_eq!(
+        vfs.getattr(&snapshot_root.join("file.txt"))?.1,
+        NodeType::File
+    );
+    Ok(())
+}
+
+#[test]
+fn snapshots_tree_is_read_only() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    let snapshot_name = vfs
+        .dir_entries_from_path(Path::new("/snapshots"))?
+        .into_iter()
+        .map(|node| node.name().into_owned())
+        .next()
+        .expect("snapshot entry");
+    let readonly = Path::new("/snapshots").join(&snapshot_name);
+    let file = readonly.join("file.txt");
+
+    assert!(vfs.mkdir(&readonly.join("newdir")).is_err());
+    assert!(vfs.unlink(&file).is_err());
+    assert!(vfs.rmdir(&readonly).is_err());
+    assert!(
+        vfs.symlink(&readonly.join("link"), Path::new("file.txt"))
+            .is_err()
+    );
+    assert!(
+        vfs.link(&readonly.join("file.txt"), &readonly.join("hardlink"))
+            .is_err()
+    );
+    assert!(
+        vfs.setxattr(
+            &readonly.join("file.txt"),
+            std::ffi::OsStr::new("user.test"),
+            b"value"
+        )
+        .is_err()
+    );
+
+    let fh = vfs.open(&file)?.expect("file handle");
+    assert!(vfs.write(fh, 0, b"no".to_vec()).is_err());
+    assert!(!vfs.is_writable(fh));
+    vfs.release(fh);
+    Ok(())
+}
+
+#[test]
+fn snapshot_updates_snapshots_tree() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    vfs.setxattr(
+        Path::new("/current/file.txt"),
+        std::ffi::OsStr::new("user.test"),
+        b"value",
+    )?;
+    vfs.snapshot()?;
+
+    assert_eq!(vfs.dir_entries_from_path(Path::new("/snapshots"))?.len(), 2);
     Ok(())
 }

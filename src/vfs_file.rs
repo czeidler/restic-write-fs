@@ -17,6 +17,8 @@ use crate::{SparseStage, cache::Cache};
 pub struct VFSFile {
     /// Path of the file within the snapshot.
     path: PathBuf,
+    /// Whether writes to this file are allowed.
+    writable: bool,
     /// Starts as a ReadFile and gets lazyly upgrade to a WriteableFile on the first write
     file: RwLock<VFSOpenFile>,
 }
@@ -54,6 +56,7 @@ impl VFSFile {
         let open_file = CachedOpenFile::from_node(repo, node)?;
         Ok(Self {
             path: path.into(),
+            writable: true,
             file: RwLock::new(VFSOpenFile::ReadFile(open_file)),
         })
     }
@@ -67,8 +70,22 @@ impl VFSFile {
     pub fn from_staged_file(path: impl Into<PathBuf>, file: File) -> Self {
         Self {
             path: path.into(),
+            writable: true,
             file: RwLock::new(VFSOpenFile::WriteFile(file)),
         }
+    }
+
+    /// Sets whether writes to this file are allowed.
+    #[must_use]
+    pub fn with_writable(mut self, writable: bool) -> Self {
+        self.writable = writable;
+        self
+    }
+
+    /// Whether writes to this file are allowed.
+    #[must_use]
+    pub fn is_writable(&self) -> bool {
+        self.writable
     }
 
     /// The path of the file within the snapshot.
@@ -163,6 +180,13 @@ impl VFSFile {
         offset: usize,
         data: &[u8],
     ) -> RusticResult<usize> {
+        if !self.writable {
+            return Err(RusticError::new(
+                ErrorKind::Unsupported,
+                "Cannot write to read-only file `{path}`.",
+            )
+            .attach_context("path", self.path.display().to_string()));
+        }
         let mut file = self.file.write().unwrap();
         match &*file {
             VFSOpenFile::ReadFile(open_file) => {

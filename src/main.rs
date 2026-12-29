@@ -1,4 +1,4 @@
-use std::{ffi::OsStr, path::PathBuf, process::ExitCode};
+use std::{path::PathBuf, process::ExitCode};
 
 use clap::Parser;
 use restic_shared_fs::{
@@ -8,7 +8,10 @@ use restic_shared_fs::{
 use rustic_backend::BackendOptions;
 use rustic_core::{CredentialOptions, Credentials, Repository, RepositoryOptions, RusticResult};
 
-/// Mount a restic repository as a read-only file system.
+/// Mount a restic repository as a file system.
+///
+/// The current snapshot is mounted writable under `/current`; other snapshots
+/// are mounted read-only under `/snapshots`.
 #[derive(Debug, Parser)]
 #[command(name = "restic-shared-fs", version, about)]
 struct Cli {
@@ -45,7 +48,7 @@ fn run(cli: Cli) -> RusticResult<()> {
     let vfs = Vfs::from_dir_node(repo, &root, base_dir)?;
 
     let fs = fuse_mt::FuseMT::new(FuseFS::new(vfs, FilePolicy::Read)?, 1);
-    fuse_mt::mount(fs, &cli.mountpoint, &[OsStr::new("-o"), OsStr::new("ro")]).map_err(|err| {
+    fuse_mt::mount(fs, &cli.mountpoint, &[]).map_err(|err| {
         rustic_core::RusticError::with_source(
             rustic_core::ErrorKind::InputOutput,
             "Failed to mount the repository at `{mountpoint}`.",
