@@ -113,6 +113,24 @@ impl FilesystemMT for FuseFS {
         Ok(target.into_bytes())
     }
 
+    fn utimens(
+        &self,
+        _req: RequestInfo,
+        path: &Path,
+        _fh: Option<u64>,
+        _atime: Option<SystemTime>,
+        _mtime: Option<SystemTime>,
+    ) -> ResultEmpty {
+        self.vfs.touch(path).map_err(|_| {
+            if self.vfs.getattr(path).is_ok() {
+                libc::EIO
+            } else {
+                libc::ENOENT
+            }
+        })?;
+        Ok(())
+    }
+
     fn open(&self, _req: RequestInfo, path: &Path, _flags: u32) -> ResultOpen {
         if matches!(self.file_policy, FilePolicy::Forbidden) {
             return Err(libc::ENOTSUP);

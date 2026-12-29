@@ -639,6 +639,89 @@ fn create_creates_staged_file() -> RusticResult<()> {
 }
 
 #[test]
+fn control_exposes_sync_file() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    let root: Vec<_> = vfs
+        .dir_entries_from_path(Path::new("/"))?
+        .into_iter()
+        .map(|node| node.name().into_owned())
+        .collect();
+    assert!(root.contains(&std::ffi::OsString::from("control")));
+
+    let (_, node_type) = vfs.getattr(Path::new("/control"))?;
+    assert_eq!(node_type, NodeType::Dir);
+
+    let control: Vec<_> = vfs
+        .dir_entries_from_path(Path::new("/control"))?
+        .into_iter()
+        .map(|node| node.name().into_owned())
+        .collect();
+    assert_eq!(control, [std::ffi::OsString::from("sync")]);
+
+    let (meta, node_type) = vfs.getattr(Path::new("/control/sync"))?;
+    assert_eq!(node_type, NodeType::File);
+    assert_eq!(meta.size, 0);
+
+    assert!(vfs.getattr(Path::new("/control/missing")).is_err());
+    Ok(())
+}
+
+#[test]
+fn touching_control_sync_creates_snapshot() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    vfs.setxattr(
+        Path::new("/current/file.txt"),
+        std::ffi::OsStr::new("user.test"),
+        b"value",
+    )?;
+    vfs.touch(Path::new("/control/sync"))?;
+    test.refresh()?;
+
+    let snapshot = test
+        .repo
+        .get_all_snapshots()?
+        .into_iter()
+        .max_by_key(|snapshot| snapshot.time.clone())
+        .expect("snapshot");
+    let node = test
+        .repo
+        .node_from_snapshot_and_path(&snapshot, "file.txt")?;
+    assert!(
+        node.meta
+            .extended_attributes
+            .iter()
+            .any(|attr| attr.name == "user.test")
+    );
+    Ok(())
+}
+
+#[test]
+fn touching_regular_path_is_noop() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    vfs.touch(Path::new("/current/file.txt"))?;
+    assert_eq!(vfs.dir_entries_from_path(Path::new("/snapshots"))?.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn create_commits_new_file() -> RusticResult<()> {
     let mut test = TestRepo::new()?;
     test.write("file.txt", "original");

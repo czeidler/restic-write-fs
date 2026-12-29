@@ -156,6 +156,8 @@ enum Resolved {
     Rustic(TreeId, PathBuf),
     /// The path is a virtual directory.
     Virtual,
+    /// The path is within `/control`, carrying the path relative to `/control`.
+    Control(PathBuf),
     /// The path is a virtual symlink.
     Link(OsString),
 }
@@ -166,6 +168,9 @@ impl Vfs {
         let normalized = normalize_path(path);
         if let Ok(relative) = normalized.strip_prefix("current") {
             return Ok(Resolved::Current(relative.to_path_buf()));
+        }
+        if let Ok(relative) = normalized.strip_prefix("control") {
+            return Ok(Resolved::Control(relative.to_path_buf()));
         }
         let tree = self.tree.read().unwrap();
         match tree.get_path(&normalized) {
@@ -236,7 +241,7 @@ pub struct Vfs {
     /// The root virtual tree containing `/current` and `/snapshots`
     tree: RwLock<VfsTree>,
 
-    repo: IndexedRepo,
+    repo: RwLock<Option<IndexedRepo>>,
     snapshot: RwLock<SnapshotFile>,
     device_id: String,
     cache: Cache,
@@ -250,6 +255,19 @@ pub struct Vfs {
 struct Manifest {
     /// Human readable identifier of the staging area.
     id: String,
+}
+
+/// Read guard which dereferences to the repository handle.
+struct RepoGuard<'a>(std::sync::RwLockReadGuard<'a, Option<IndexedRepo>>);
+
+impl std::ops::Deref for RepoGuard<'_> {
+    type Target = IndexedRepo;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+            .as_ref()
+            .expect("repository handle is always available")
+    }
 }
 
 impl Vfs {
@@ -291,7 +309,7 @@ impl Vfs {
 
         Ok(Self {
             tree: RwLock::new(tree),
-            repo,
+            repo: RwLock::new(Some(repo)),
             snapshot: RwLock::new(snapshot),
             device_id,
             cache,
@@ -317,6 +335,11 @@ impl Vfs {
         tree.add_tree(Path::new("snapshots"), snapshots_tree)
             .map_err(|err| {
                 RusticError::with_source(ErrorKind::Vfs, "Failed to add `/snapshots` tree.", err)
+                    .ask_report()
+            })?;
+        tree.add_tree(Path::new("control"), VfsTree::VirtualTree(BTreeMap::new()))
+            .map_err(|err| {
+                RusticError::with_source(ErrorKind::Vfs, "Failed to add `/control` tree.", err)
                     .ask_report()
             })?;
         Ok(tree)
@@ -354,9 +377,28 @@ impl Vfs {
         Ok(tree)
     }
 
+    /// Returns a read guard to the repository handle.
+    fn repo(&self) -> RepoGuard<'_> {
+        RepoGuard(self.repo.read().unwrap())
+    }
+
+    /// Reloads the repository index from the backend.
+    ///
+    /// Writing trees or data blobs only updates the index files in the
+    /// backend; the in-memory index of this repository handle stays stale
+    /// until it is reloaded.
+    fn refresh_repo(&self) -> RusticResult<()> {
+        let mut guard = self.repo.write().unwrap();
+        let repo = guard.take().ok_or_else(|| {
+            RusticError::new(ErrorKind::Internal, "Repository handle is not available.")
+        })?;
+        *guard = Some(repo.to_indexed()?);
+        Ok(())
+    }
+
     /// Updates the `/current` and `/snapshots` subtrees after the snapshot changed.
     fn refresh_snapshots(&self, current: &SnapshotFile) -> RusticResult<()> {
-        let mut snapshots = self.repo.get_all_snapshots()?;
+        let mut snapshots = self.repo().get_all_snapshots()?;
         if !snapshots.iter().any(|s| s.id == current.id) {
             snapshots.push(current.clone());
         }
@@ -469,13 +511,14 @@ impl Vfs {
 
         let existing_snapshot = self.snapshot.read().unwrap();
         let snapshot = self.staging_area.commit(
-            &self.repo,
+            &self.repo(),
             &self.staging_area.files_directory(),
             &frozen_directory,
             &self.cache,
             &existing_snapshot,
         )?;
         drop(existing_snapshot);
+        self.refresh_repo()?;
 
         *self.snapshot.write().unwrap() = snapshot.clone();
         self.refresh_snapshots(&snapshot)?;
@@ -488,11 +531,11 @@ impl Vfs {
                 continue;
             }
             let node = self
-                .repo
+                .repo()
                 .node_from_snapshot_and_path(&snapshot, &file.path().to_string_lossy())
                 .ok();
             file.unfreeze(
-                &self.repo,
+                &self.repo(),
                 &self.cache,
                 &self.staging_area,
                 &frozen_directory,
@@ -506,7 +549,8 @@ impl Vfs {
         if snapshot {
             self.snapshot()?;
         }
-        let (tree, parents) = merge_branches(&self.repo, &self.device_id)?;
+        let (tree, parents) = merge_branches(&self.repo(), &self.device_id)?;
+        self.refresh_repo()?;
         let mut existing_snapshot = self.snapshot.write().unwrap();
         if existing_snapshot.tree == tree {
             return Ok(existing_snapshot.clone());
@@ -541,9 +585,9 @@ impl Vfs {
             .unwrap_or_default();
         snapshot.summary = Some(summary);
 
-        self.repo.save_snapshots(vec![snapshot.clone()])?;
+        self.repo().save_snapshots(vec![snapshot.clone()])?;
         let insert_snapshot = self
-            .repo
+            .repo()
             .get_matching_snapshots(|s| s.time == snapshot.time)?
             .first()
             .ok_or(RusticError::new(
@@ -556,6 +600,38 @@ impl Vfs {
         drop(existing_snapshot);
         self.refresh_snapshots(&insert_snapshot)?;
         Ok(insert_snapshot)
+    }
+
+    /// Handles a timestamp update ("touch") of `path`.
+    ///
+    /// Touching `/control/sync` triggers a sync which also creates a snapshot.
+    /// Touching any other existing path is a no-op.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The path which was touched
+    ///
+    /// # Errors
+    ///
+    /// * If the path does not exist.
+    /// * If the sync failed.
+    pub fn touch(&self, path: &Path) -> RusticResult<()> {
+        match self.resolve(path)? {
+            Resolved::Control(relative) if relative == Path::new("sync") => {
+                self.sync(true)?;
+                Ok(())
+            }
+            Resolved::Control(relative) if relative.as_os_str().is_empty() => Ok(()),
+            Resolved::Control(_) => Err(RusticError::new(
+                ErrorKind::Vfs,
+                "Path `{path}` does not exist in `/control`.",
+            )
+            .attach_context("path", path.display().to_string())),
+            _ => {
+                self.getattr(path)?;
+                Ok(())
+            }
+        }
     }
 
     pub fn open(&self, path: &Path) -> RusticResult<Option<u64>> {
@@ -584,14 +660,14 @@ impl Vfs {
                 if !node.is_file() {
                     return Ok(None);
                 }
-                VFSFile::new(&self.repo, relative, &node)?
+                VFSFile::new(&self.repo(), relative, &node)?
             }
         } else {
             let node = self.node_from_path(path)?;
             if !node.is_file() {
                 return Ok(None);
             }
-            VFSFile::new(&self.repo, &normalized, &node)?.with_writable(false)
+            VFSFile::new(&self.repo(), &normalized, &node)?.with_writable(false)
         };
         Ok(Some(self.insert_open_file(file)))
     }
@@ -826,7 +902,7 @@ impl Vfs {
 
     pub fn read(&self, fh: u64, offset: usize, size: usize) -> RusticResult<Option<Bytes>> {
         if let Some(file) = self.open_files.read().unwrap().get(&fh) {
-            let data = file.read_file_at(&self.repo, &self.cache, offset, size)?;
+            let data = file.read_file_at(&self.repo(), &self.cache, offset, size)?;
             return Ok(Some(data));
         } else {
             return Ok(None);
@@ -839,7 +915,7 @@ impl Vfs {
             return Ok(None);
         };
         let written =
-            file.write_file_at(&self.repo, &self.cache, &self.staging_area, offset, &data)?;
+            file.write_file_at(&self.repo(), &self.cache, &self.staging_area, offset, &data)?;
         Ok(Some(u32::try_from(written).map_err(|err| {
             RusticError::with_source(ErrorKind::Internal, "Failed convert usize to u32`", err)
                 .ask_report()
@@ -975,9 +1051,9 @@ impl Vfs {
             let target = node.node_type.to_link();
             self.staging_area.symlink(&relative, target)?;
         } else {
-            let open_file = CachedOpenFile::from_node(&self.repo, &node)?;
+            let open_file = CachedOpenFile::from_node(&self.repo(), &node)?;
             VFSFile::stage_file(
-                &self.repo,
+                &self.repo(),
                 &self.cache,
                 &self.staging_area,
                 &relative,
@@ -1081,15 +1157,22 @@ impl Vfs {
         match self.resolve(path)? {
             Resolved::Current(relative) => {
                 let tree_id = self.snapshot.read().unwrap().tree;
-                Ok(self.repo.node_from_path(tree_id, &relative)?)
+                Ok(self.repo().node_from_path(tree_id, &relative)?)
             }
-            Resolved::Rustic(tree_id, path) => Ok(self.repo.node_from_path(tree_id, &path)?),
+            Resolved::Rustic(tree_id, path) => Ok(self.repo().node_from_path(tree_id, &path)?),
             Resolved::Virtual => Ok(Node {
                 name: String::new(),
                 node_type: NodeType::Dir,
                 meta,
                 content: None,
                 subtree: None,
+            }),
+            Resolved::Control(relative) => control_node(&relative).ok_or_else(|| {
+                RusticError::new(
+                    ErrorKind::Vfs,
+                    "Path `{path}` does not exist in `/control`.",
+                )
+                .attach_context("path", path.display().to_string())
             }),
             Resolved::Link(target) => Ok(Node {
                 name: String::new(),
@@ -1149,9 +1232,9 @@ impl Vfs {
             match resolved {
                 Resolved::Current(relative) => {
                     let tree_id = self.snapshot.read().unwrap().tree;
-                    let node = self.repo.node_from_path(tree_id, &relative)?;
+                    let node = self.repo().node_from_path(tree_id, &relative)?;
                     if node.is_dir() {
-                        let tree = self.repo.get_tree(&node.subtree.unwrap())?;
+                        let tree = self.repo().get_tree(&node.subtree.unwrap())?;
                         for node in tree.nodes {
                             entries.insert(node.name().to_os_string(), node);
                         }
@@ -1159,9 +1242,9 @@ impl Vfs {
                     Ok(())
                 }
                 Resolved::Rustic(tree_id, path) => {
-                    let node = self.repo.node_from_path(tree_id, &path)?;
+                    let node = self.repo().node_from_path(tree_id, &path)?;
                     if node.is_dir() {
-                        let tree = self.repo.get_tree(&node.subtree.unwrap())?;
+                        let tree = self.repo().get_tree(&node.subtree.unwrap())?;
                         for node in tree.nodes {
                             entries.insert(node.name().to_os_string(), node);
                         }
@@ -1184,6 +1267,19 @@ impl Vfs {
                         }
                     }
                     Ok(())
+                }
+                Resolved::Control(relative) => {
+                    if relative.as_os_str().is_empty() {
+                        let sync = control_node(Path::new("sync")).expect("control sync node");
+                        entries.insert(sync.name().to_os_string(), sync);
+                        Ok(())
+                    } else {
+                        Err(RusticError::new(
+                            ErrorKind::Vfs,
+                            "Path `{path}` is not a directory.",
+                        )
+                        .attach_context("path", path.display().to_string()))
+                    }
                 }
                 Resolved::Link(target) => Err(RusticError::new(
                     ErrorKind::Vfs,
@@ -1250,6 +1346,28 @@ impl Vfs {
 /// Formats the snapshot time into a folder name below `/snapshots`.
 fn snapshot_folder_name(time: &Zoned) -> String {
     time.strftime("%Y-%m-%d_%H-%M-%S").to_string()
+}
+
+/// Returns the virtual [`Node`] for a path relative to `/control`.
+fn control_node(relative: &Path) -> Option<Node> {
+    if relative.as_os_str().is_empty() {
+        return Some(Node {
+            name: String::new(),
+            node_type: NodeType::Dir,
+            meta: Metadata::default(),
+            content: None,
+            subtree: None,
+        });
+    }
+    if relative == Path::new("sync") {
+        let meta = Metadata {
+            mode: Some(0o644),
+            size: 0,
+            ..Metadata::default()
+        };
+        return Some(Node::new_node(OsStr::new("sync"), NodeType::File, meta));
+    }
+    None
 }
 
 /// Maps local file system metadata of a staged path to [`Metadata`] and [`NodeType`].
