@@ -10,9 +10,9 @@ use rustic_core::{
 };
 
 use fuse_mt::{
-    CallbackResult, DirectoryEntry, FileAttr, FileType, FilesystemMT, RequestInfo, ResultData,
-    ResultEmpty, ResultEntry, ResultOpen, ResultReaddir, ResultSlice, ResultWrite, ResultXattr,
-    Xattr,
+    CallbackResult, CreatedEntry, DirectoryEntry, FileAttr, FileType, FilesystemMT, RequestInfo,
+    ResultCreate, ResultData, ResultEmpty, ResultEntry, ResultOpen, ResultReaddir, ResultSlice,
+    ResultWrite, ResultXattr, Xattr,
 };
 
 use crate::vfs::{FilePolicy, Vfs};
@@ -123,6 +123,28 @@ impl FilesystemMT for FuseFS {
         return Err(libc::ENOENT);
     }
 
+    fn create(
+        &self,
+        _req: RequestInfo,
+        parent: &Path,
+        name: &OsStr,
+        _mode: u32,
+        flags: u32,
+    ) -> ResultCreate {
+        if matches!(self.file_policy, FilePolicy::Forbidden) {
+            return Err(libc::ENOTSUP);
+        }
+        let path = parent.join(name);
+        let fh = self.vfs.create(&path).map_err(|_| libc::EEXIST)?;
+        let (meta, node_type) = self.vfs.getattr(&path).map_err(|_| libc::ENOENT)?;
+        Ok(CreatedEntry {
+            ttl: Duration::from_secs(1),
+            attr: metadata_to_file_attr(&meta, &node_type, self.now),
+            fh,
+            flags,
+        })
+    }
+
     fn release(
         &self,
         _req: RequestInfo,
@@ -206,13 +228,7 @@ impl FilesystemMT for FuseFS {
         Ok(())
     }
 
-    fn mkdir(
-        &self,
-        _req: RequestInfo,
-        parent: &Path,
-        name: &OsStr,
-        _mode: u32,
-    ) -> ResultEntry {
+    fn mkdir(&self, _req: RequestInfo, parent: &Path, name: &OsStr, _mode: u32) -> ResultEntry {
         let path = parent.join(name);
         self.vfs.mkdir(&path).map_err(|_| libc::EEXIST)?;
         let (meta, node_type) = self.vfs.getattr(&path).map_err(|_| libc::ENOENT)?;

@@ -149,6 +149,41 @@ impl SparseStage {
             })
     }
 
+    /// Creates a new empty file in the stage and returns its handle.
+    ///
+    /// An existing staged file is truncated and a pending deletion marker is
+    /// removed.
+    pub fn create_file(&self, path: impl AsRef<Path>) -> RusticResult<File> {
+        let path = relative_path(path.as_ref())?;
+        let destination = self.files_directory().join(&path);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to create staging directory `{parent}`.",
+                    err,
+                )
+                .attach_context("path", parent.display().to_string())
+            })?;
+        }
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&destination)
+            .map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to create staged file `{destination}`.",
+                    err,
+                )
+                .attach_context("path", destination.display().to_string())
+            })?;
+        self.unmark_deleted(&path)?;
+        Ok(file)
+    }
+
     pub fn try_open_file(&self, path: impl AsRef<Path>) -> RusticResult<Option<File>> {
         let path = relative_path(path.as_ref())?;
         let destination = self.files_directory().join(&path);
@@ -280,11 +315,7 @@ impl SparseStage {
     /// * If either path is not a valid relative snapshot path.
     /// * If the source path is not staged.
     /// * If the hard link could not be created in the staging directory.
-    pub fn link(
-        &self,
-        path: impl AsRef<Path>,
-        new_path: impl AsRef<Path>,
-    ) -> RusticResult<()> {
+    pub fn link(&self, path: impl AsRef<Path>, new_path: impl AsRef<Path>) -> RusticResult<()> {
         let path = relative_path(path.as_ref())?;
         let new_path = relative_path(new_path.as_ref())?;
         let source = self.files_directory().join(&path);

@@ -610,3 +610,53 @@ fn snapshot_updates_snapshots_tree() -> RusticResult<()> {
     assert_eq!(vfs.dir_entries_from_path(Path::new("/snapshots"))?.len(), 2);
     Ok(())
 }
+
+#[test]
+fn create_creates_staged_file() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    let fh = vfs.create(Path::new("/current/new.txt"))?;
+    vfs.write(fh, 0, b"new contents".to_vec())?
+        .expect("written bytes");
+    vfs.release(fh);
+
+    let (meta, node_type) = vfs.getattr(Path::new("/current/new.txt"))?;
+    assert_eq!(node_type, NodeType::File);
+    assert_eq!(meta.size, "new contents".len() as u64);
+
+    let fh = vfs.open(Path::new("/current/new.txt"))?.expect("file handle");
+    let data = vfs.read(fh, 0, 64)?.expect("read data");
+    assert_eq!(&data[..], b"new contents");
+    vfs.release(fh);
+
+    assert!(vfs.create(Path::new("/snapshots/new.txt")).is_err());
+    Ok(())
+}
+
+#[test]
+fn create_commits_new_file() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    let fh = vfs.create(Path::new("/current/new.txt"))?;
+    vfs.write(fh, 0, b"new contents".to_vec())?
+        .expect("written bytes");
+    vfs.release(fh);
+
+    let snapshot = vfs.snapshot()?;
+    test.refresh()?;
+    let node = test
+        .repo
+        .node_from_snapshot_and_path(&snapshot, "new.txt")?;
+    assert_eq!(node.meta.size, "new contents".len() as u64);
+    Ok(())
+}

@@ -593,13 +593,33 @@ impl Vfs {
             }
             VFSFile::new(&self.repo, &normalized, &node)?.with_writable(false)
         };
-        let fh = {
-            let mut open_files = self.open_files.write().unwrap();
-            let fh = open_files.last_key_value().map_or(0, |(fh, _)| *fh + 1);
-            _ = open_files.insert(fh, file);
-            fh
-        };
-        Ok(Some(fh))
+        Ok(Some(self.insert_open_file(file)))
+    }
+
+    /// Create a new empty file at `path` and open it for writing.
+    ///
+    /// The file is staged in the staging area and takes effect on the next
+    /// snapshot.
+    pub fn create(&self, path: &Path) -> RusticResult<u64> {
+        let relative = self.writable_relative(path)?;
+        if relative.as_os_str().is_empty() {
+            return Err(RusticError::new(
+                ErrorKind::InvalidInput,
+                "Cannot create a file at the root directory.",
+            )
+            .attach_context("path", path.display().to_string()));
+        }
+        if let Ok((_, node_type)) = self.getattr(path) {
+            if !matches!(node_type, NodeType::File) {
+                return Err(RusticError::new(
+                    ErrorKind::InvalidInput,
+                    "Path `{path}` already exists and is not a file.",
+                )
+                .attach_context("path", path.display().to_string()));
+            }
+        }
+        let handle = self.staging_area.create_file(&relative)?;
+        Ok(self.insert_open_file(VFSFile::from_staged_file(relative, handle)))
     }
 
     /// Remove a file or directory from the snapshot.
@@ -784,6 +804,14 @@ impl Vfs {
 
     pub fn release(&self, fh: u64) {
         _ = self.open_files.write().unwrap().remove(&fh);
+    }
+
+    /// Registers an open file and returns its handle.
+    fn insert_open_file(&self, file: VFSFile) -> u64 {
+        let mut open_files = self.open_files.write().unwrap();
+        let fh = open_files.last_key_value().map_or(0, |(fh, _)| *fh + 1);
+        _ = open_files.insert(fh, file);
+        fh
     }
 
     /// Whether the open file handle can be written to.
