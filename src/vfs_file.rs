@@ -34,6 +34,10 @@ enum VFSOpenFile {
     /// Writes to a frozen file copy the file back into the live staging area
     /// first (copy-on-write), so the in-flight upload keeps a consistent copy.
     Frozen(File),
+    /// A frozen copy of a staged file which is not open by any handle.
+    ///
+    /// Behaves like [`VFSOpenFile::Frozen`], but keeps no file handle open.
+    FrozenClosed,
 }
 
 impl VFSFile {
@@ -75,6 +79,19 @@ impl VFSFile {
         }
     }
 
+    /// Creates a handle for a staged file which is not open by any user.
+    ///
+    /// The file is treated as frozen: it is not moved by [`VFSFile::freeze`],
+    /// and [`VFSFile::unfreeze`] removes the frozen copy once the upload
+    /// finished.
+    pub fn frozen_closed(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            writable: true,
+            file: RwLock::new(VFSOpenFile::FrozenClosed),
+        }
+    }
+
     /// Sets whether writes to this file are allowed.
     #[must_use]
     pub fn with_writable(mut self, writable: bool) -> Self {
@@ -110,37 +127,26 @@ impl VFSFile {
         &self,
         repo: &Repository<S>,
         cache: &Cache,
+        frozen_directory: &Path,
         offset: usize,
         length: usize,
     ) -> RusticResult<Bytes> {
         let mut file = self.file.write().unwrap();
         match &mut *file {
-            VFSOpenFile::WriteFile(file) | VFSOpenFile::Frozen(file) => {
-                file.seek(SeekFrom::Start(offset as u64)).map_err(|err| {
+            VFSOpenFile::FrozenClosed => {
+                let frozen = frozen_directory.join(&self.path);
+                let mut handle = File::open(&frozen).map_err(|err| {
                     RusticError::with_source(
                         ErrorKind::InputOutput,
-                        "Failed to seek in staged file.",
+                        "Failed to open frozen file `{frozen}`.",
                         err,
                     )
+                    .attach_context("frozen", frozen.display().to_string())
                 })?;
-                let mut buffer = vec![0; length];
-                let mut read = 0;
-                while read < length {
-                    match file.read(&mut buffer[read..]) {
-                        Ok(0) => break,
-                        Ok(n) => read += n,
-                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-                        Err(err) => {
-                            return Err(RusticError::with_source(
-                                ErrorKind::InputOutput,
-                                "Failed to read staged file.",
-                                err,
-                            ));
-                        }
-                    }
-                }
-                buffer.truncate(read);
-                Ok(buffer.into())
+                read_handle(&mut handle, offset, length)
+            }
+            VFSOpenFile::WriteFile(file) | VFSOpenFile::Frozen(file) => {
+                read_handle(file, offset, length)
             }
             VFSOpenFile::ReadFile(open_file) => open_file.read_at(repo, cache, offset, length),
         }
@@ -177,6 +183,7 @@ impl VFSFile {
         repo: &Repository<S>,
         cache: &Cache,
         staging_area: &SparseStage,
+        frozen_directory: &Path,
         offset: usize,
         data: &[u8],
     ) -> RusticResult<usize> {
@@ -209,6 +216,26 @@ impl VFSFile {
                         err,
                     )
                 })?;
+                std::io::copy(&mut frozen, &mut staged).map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to copy frozen file into staging area.",
+                        err,
+                    )
+                })?;
+                *file = VFSOpenFile::WriteFile(staged);
+            }
+            VFSOpenFile::FrozenClosed => {
+                let frozen = frozen_directory.join(&self.path);
+                let mut frozen = File::open(&frozen).map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to open frozen file `{frozen}`.",
+                        err,
+                    )
+                    .attach_context("frozen", frozen.display().to_string())
+                })?;
+                let mut staged = staging_area.open_file(&self.path)?;
                 std::io::copy(&mut frozen, &mut staged).map_err(|err| {
                     RusticError::with_source(
                         ErrorKind::InputOutput,
@@ -288,7 +315,10 @@ impl VFSFile {
     /// Whether the file is currently frozen for an upload.
     #[must_use]
     pub fn is_frozen(&self) -> bool {
-        matches!(&*self.file.read().unwrap(), VFSOpenFile::Frozen(_))
+        matches!(
+            &*self.file.read().unwrap(),
+            VFSOpenFile::Frozen(_) | VFSOpenFile::FrozenClosed
+        )
     }
 
     /// Resolves a frozen file after its upload.
@@ -317,7 +347,10 @@ impl VFSFile {
         node: Option<&Node>,
     ) -> RusticResult<()> {
         let mut file = self.file.write().unwrap();
-        if !matches!(&*file, VFSOpenFile::Frozen(_)) {
+        if !matches!(
+            &*file,
+            VFSOpenFile::Frozen(_) | VFSOpenFile::FrozenClosed
+        ) {
             return Ok(());
         }
         let live = staging_area.staged_path(&self.path)?;
@@ -416,6 +449,31 @@ impl VFSFile {
 // helper struct holding blob startpoints of the content
 #[derive(Debug)]
 struct ContentStartpoints(Vec<usize>);
+
+/// Reads `length` bytes at `offset` from an open file handle.
+fn read_handle(file: &mut File, offset: usize, length: usize) -> RusticResult<Bytes> {
+    file.seek(SeekFrom::Start(offset as u64)).map_err(|err| {
+        RusticError::with_source(ErrorKind::InputOutput, "Failed to seek in staged file.", err)
+    })?;
+    let mut buffer = vec![0; length];
+    let mut read = 0;
+    while read < length {
+        match file.read(&mut buffer[read..]) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => {
+                return Err(RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to read staged file.",
+                    err,
+                ));
+            }
+        }
+    }
+    buffer.truncate(read);
+    Ok(buffer.into())
+}
 
 impl ContentStartpoints {
     fn from_sizes(sizes: impl IntoIterator<Item = RusticResult<usize>>) -> RusticResult<Self> {

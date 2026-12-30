@@ -518,6 +518,10 @@ impl Vfs {
             }
         }
 
+        // Also freeze staged files which are not open by any handle, so they
+        // can be edited while the upload is running.
+        let closed_files = self.freeze_closed_files(&frozen_directory)?;
+
         let existing_snapshot = self.snapshot.read().unwrap().clone();
         let snapshot = self.staging_area.commit(
             &self.repo(),
@@ -555,7 +559,70 @@ impl Vfs {
                 node.as_ref(),
             )?;
         }
+        drop(open_files);
+
+        // Unfreeze the closed files, which removes their frozen copies.
+        let mut open_files = self.open_files.write().unwrap();
+        for fh in closed_files {
+            if let Some(file) = open_files.get(&fh) {
+                let node = self
+                    .repo()
+                    .node_from_snapshot_and_path(&snapshot, &file.path().to_string_lossy())
+                    .ok();
+                file.unfreeze(
+                    &self.repo(),
+                    &self.cache,
+                    &self.staging_area,
+                    &frozen_directory,
+                    node.as_ref(),
+                )?;
+            }
+            _ = open_files.remove(&fh);
+        }
         Ok(snapshot)
+    }
+
+    /// Moves all staged files which are not open by any handle into
+    /// `frozen_directory` and registers them as closed frozen files.
+    ///
+    /// Returns the handles of the registered files.
+    fn freeze_closed_files(&self, frozen_directory: &Path) -> RusticResult<Vec<u64>> {
+        let open_paths: BTreeSet<PathBuf> = self
+            .open_files
+            .read()
+            .unwrap()
+            .values()
+            .map(|file| file.path().to_path_buf())
+            .collect();
+        let mut handles = Vec::new();
+        for path in self.staging_area.staged_files()? {
+            if open_paths.contains(&path) {
+                continue;
+            }
+            let live = self.staging_area.staged_path(&path)?;
+            let frozen = frozen_directory.join(&path);
+            if let Some(parent) = frozen.parent() {
+                fs::create_dir_all(parent).map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to create frozen directory `{parent}`.",
+                        err,
+                    )
+                    .attach_context("path", parent.display().to_string())
+                })?;
+            }
+            fs::rename(&live, &frozen).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to move staged file `{live}` to `{frozen}`.",
+                    err,
+                )
+                .attach_context("live", live.display().to_string())
+                .attach_context("frozen", frozen.display().to_string())
+            })?;
+            handles.push(self.insert_open_file(VFSFile::frozen_closed(path)));
+        }
+        Ok(handles)
     }
 
     pub fn sync(&self, snapshot: bool) -> RusticResult<rustic_core::repofile::SnapshotFile> {
@@ -916,8 +983,15 @@ impl Vfs {
     }
 
     pub fn read(&self, fh: u64, offset: usize, size: usize) -> RusticResult<Option<Bytes>> {
+        let frozen_directory = self.staging_area.staging_directory().join("frozen");
         if let Some(file) = self.open_files.read().unwrap().get(&fh) {
-            let data = file.read_file_at(&self.repo(), &self.cache, offset, size)?;
+            let data = file.read_file_at(
+                &self.repo(),
+                &self.cache,
+                &frozen_directory,
+                offset,
+                size,
+            )?;
             return Ok(Some(data));
         } else {
             return Ok(None);
@@ -925,12 +999,19 @@ impl Vfs {
     }
 
     pub fn write(&self, fh: u64, offset: usize, data: Vec<u8>) -> RusticResult<Option<u32>> {
+        let frozen_directory = self.staging_area.staging_directory().join("frozen");
         let open_files = self.open_files.read().unwrap();
         let Some(file) = open_files.get(&fh) else {
             return Ok(None);
         };
-        let written =
-            file.write_file_at(&self.repo(), &self.cache, &self.staging_area, offset, &data)?;
+        let written = file.write_file_at(
+            &self.repo(),
+            &self.cache,
+            &self.staging_area,
+            &frozen_directory,
+            offset,
+            &data,
+        )?;
         Ok(Some(u32::try_from(written).map_err(|err| {
             RusticError::with_source(ErrorKind::Internal, "Failed convert usize to u32`", err)
                 .ask_report()
@@ -1140,14 +1221,32 @@ impl Vfs {
         }
         let staged = self.staging_area.staged_path(&relative)?;
         match fs::symlink_metadata(&staged) {
-            Ok(_) => Ok(Some(staged)),
+            Ok(_) => return Ok(Some(staged)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to read metadata of staged path `{staged}`.",
+                    err,
+                )
+                .attach_context("path", staged.display().to_string()));
+            }
+        }
+        // A staged file may currently be frozen for an upload.
+        let frozen = self
+            .staging_area
+            .staging_directory()
+            .join("frozen")
+            .join(&relative);
+        match fs::symlink_metadata(&frozen) {
+            Ok(_) => Ok(Some(frozen)),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(RusticError::with_source(
                 ErrorKind::InputOutput,
-                "Failed to read metadata of staged path `{staged}`.",
+                "Failed to read metadata of frozen path `{frozen}`.",
                 err,
             )
-            .attach_context("path", staged.display().to_string())),
+            .attach_context("path", frozen.display().to_string())),
         }
     }
 

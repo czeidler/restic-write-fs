@@ -201,6 +201,83 @@ fn commit_adds_empty_directories() -> RusticResult<()> {
 }
 
 #[test]
+fn commit_clears_staged_entries() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    let base = test.snapshot()?;
+
+    let staging = tempfile::tempdir().unwrap();
+    let stage = SparseStage::new(staging.path(), "main")?;
+
+    let added = staging.path().join("added.txt");
+    fs::write(&added, "added").unwrap();
+    stage.add("added.txt", &added)?;
+    stage.add_directory("emptyDir")?;
+    stage.remove("file.txt")?;
+
+    let cache = Cache::new(staging.path().join("cache"))?;
+    let frozen = staging.path().join("frozen");
+    let committed = stage
+        .commit(
+            &test.repo,
+            &stage.files_directory(),
+            &frozen,
+            &cache,
+            &base,
+            true,
+        )?
+        .unwrap();
+    test.refresh()?;
+
+    assert_eq!(test.contents(&committed, "added.txt")?, "added");
+    assert!(test.node(&committed, "emptyDir").is_some());
+    assert!(test.node(&committed, "file.txt").is_none());
+
+    assert!(!stage.files_directory().join("added.txt").exists());
+    assert!(!stage.files_directory().join("emptyDir").exists());
+    assert!(!stage.deleted_directory().join("file.txt").exists());
+    Ok(())
+}
+
+#[test]
+fn commit_keeps_frozen_files() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    let base = test.snapshot()?;
+
+    let staging = tempfile::tempdir().unwrap();
+    let stage = SparseStage::new(staging.path(), "main")?;
+
+    let added = staging.path().join("added.txt");
+    fs::write(&added, "added").unwrap();
+    stage.add("added.txt", &added)?;
+    let frozen = staging.path().join("frozen");
+    fs::create_dir_all(&frozen).unwrap();
+    fs::rename(
+        stage.files_directory().join("added.txt"),
+        frozen.join("added.txt"),
+    )
+    .unwrap();
+
+    let cache = Cache::new(staging.path().join("cache"))?;
+    let committed = stage
+        .commit(
+            &test.repo,
+            &stage.files_directory(),
+            &frozen,
+            &cache,
+            &base,
+            true,
+        )?
+        .unwrap();
+    test.refresh()?;
+
+    assert_eq!(test.contents(&committed, "added.txt")?, "added");
+    assert!(frozen.join("added.txt").exists());
+    Ok(())
+}
+
+#[test]
 fn commit_tags_snapshot_with_device_and_parents() -> RusticResult<()> {
     let mut test = TestRepo::new()?;
     test.write("file.txt", "original");
@@ -309,7 +386,7 @@ fn unfreeze_splits_frozen_file_into_own_cache() -> RusticResult<()> {
 
     let node = test.node(&base, "file.txt").expect("base node");
     let file = VFSFile::new(&test.repo, "file.txt", &node)?;
-    file.write_file_at(&test.repo, &upload_cache, &stage, 0, content.as_bytes())?;
+    file.write_file_at(&test.repo, &upload_cache, &stage, &frozen_dir, 0, content.as_bytes())?;
     file.freeze(&stage, &frozen_dir)?;
 
     // Upload the frozen file, which also fills the cache.
@@ -331,7 +408,7 @@ fn unfreeze_splits_frozen_file_into_own_cache() -> RusticResult<()> {
     file.unfreeze(&test.repo, &cache, &stage, &frozen_dir, Some(&committed))?;
 
     assert!(!frozen_dir.join("file.txt").exists());
-    let data = file.read_file_at(&test.repo, &cache, 0, content.len())?;
+    let data = file.read_file_at(&test.repo, &cache, &frozen_dir, 0, content.len())?;
     assert_eq!(&data[..], content.as_bytes());
     Ok(())
 }

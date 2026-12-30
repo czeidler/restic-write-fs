@@ -741,5 +741,46 @@ fn create_commits_new_file() -> RusticResult<()> {
         .repo
         .node_from_snapshot_and_path(&snapshot, "new.txt")?;
     assert_eq!(node.meta.size, "new contents".len() as u64);
+    assert!(!base.path().join("staging/files/new.txt").exists());
+    assert!(!base.path().join("staging/frozen/new.txt").exists());
+    Ok(())
+}
+
+#[test]
+fn closed_staged_file_can_be_edited_during_snapshot() -> RusticResult<()> {
+    use restic_shared_fs::vfs_file::VFSFile;
+
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    let fh = vfs.create(Path::new("/current/new.txt"))?;
+    vfs.write(fh, 0, b"first".to_vec())?.expect("written bytes");
+    vfs.release(fh);
+
+    // Simulate a write arriving while the snapshot is being committed: the
+    // closed staged file is frozen, so the write goes to a fresh live file.
+    let frozen_directory = base.path().join("staging/frozen");
+    fs::create_dir_all(&frozen_directory).unwrap();
+    fs::rename(
+        base.path().join("staging/files/new.txt"),
+        frozen_directory.join("new.txt"),
+    )
+    .unwrap();
+    let closed = VFSFile::frozen_closed("new.txt");
+    assert!(closed.is_frozen());
+
+    let fh = vfs.open(Path::new("/current/new.txt"))?.expect("file handle");
+    vfs.write(fh, 0, b"second".to_vec())?.expect("written bytes");
+    vfs.release(fh);
+
+    // The frozen copy still holds the old contents.
+    let frozen = fs::read(frozen_directory.join("new.txt")).unwrap();
+    assert_eq!(frozen, b"first");
+    let live = fs::read(base.path().join("staging/files/new.txt")).unwrap();
+    assert_eq!(live, b"second");
     Ok(())
 }

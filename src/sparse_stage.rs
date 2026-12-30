@@ -118,6 +118,20 @@ impl SparseStage {
         Ok(self.files_directory().join(relative_path(path.as_ref())?))
     }
 
+    /// Returns the relative paths of all staged files.
+    ///
+    /// Directories, symlinks and other non-file entries are not included.
+    pub fn staged_files(&self) -> RusticResult<BTreeSet<PathBuf>> {
+        let mut files = BTreeSet::new();
+        for path in collect_paths(&self.files_directory())? {
+            let local = self.files_directory().join(&path);
+            if fs::symlink_metadata(&local).is_ok_and(|metadata| metadata.is_file()) {
+                files.insert(path);
+            }
+        }
+        Ok(files)
+    }
+
     /// Creates a file in the stage in write mode
     /// It creates all parent dirs
     pub fn open_file(&self, path: impl AsRef<Path>) -> RusticResult<File> {
@@ -505,15 +519,16 @@ impl SparseStage {
         let mut summary = SnapshotSummary::default();
         let mut editor = TreeEditor::new(repo, parent.tree)?;
 
-        for path in self.deleted_paths()? {
-            editor.delete(path)?;
+        let deleted_paths = self.deleted_paths()?;
+        for path in &deleted_paths {
+            editor.delete(path.clone())?;
         }
 
         let mut paths = collect_paths(files_directory)?;
         paths.extend(collect_paths(frozen_directory)?);
-        for path in paths {
-            let mut local = files_directory.join(&path);
-            let frozen = frozen_directory.join(&path);
+        for path in &paths {
+            let mut local = files_directory.join(path);
+            let frozen = frozen_directory.join(path);
             if fs::symlink_metadata(&frozen).is_ok() {
                 local = frozen;
             }
@@ -534,7 +549,7 @@ impl SparseStage {
                 };
                 let mut node = Node::new_node(file_name, NodeType::Dir, Metadata::default());
                 set_staged_xattrs(&mut node.meta, &local)?;
-                editor.insert(path, node)?;
+                editor.insert(path.clone(), node)?;
             } else if metadata.is_symlink() {
                 let Some(file_name) = path.file_name() else {
                     return Err(RusticError::new(
@@ -553,15 +568,16 @@ impl SparseStage {
                 let mut node =
                     Node::new_node(file_name, NodeType::from_link(&target), Metadata::default());
                 set_staged_xattrs(&mut node.meta, &local)?;
-                editor.insert(path, node)?;
+                editor.insert(path.clone(), node)?;
             } else {
-                let node = self.file_node(repo, cache, &local, &path, &mut summary)?;
-                editor.insert(path, node)?;
+                let node = self.file_node(repo, cache, &local, path, &mut summary)?;
+                editor.insert(path.clone(), node)?;
             }
         }
 
         let (_, tree_id) = editor.build(&mut summary)?;
         if skip_unmodified && tree_id == parent.tree {
+            self.clear_committed(files_directory, frozen_directory, &paths, &deleted_paths)?;
             return Ok(None);
         }
 
@@ -602,7 +618,88 @@ impl SparseStage {
                 "Inserted snapshot not found",
             ))?
             .clone();
+        self.clear_committed(files_directory, frozen_directory, &paths, &deleted_paths)?;
         Ok(Some(insert_snapshot))
+    }
+
+    /// Removes staged entries which have been committed.
+    ///
+    /// Frozen files are left in place: they are owned by open file handles and
+    /// removed when the handle is unfrozen. Live files which were written
+    /// concurrently during the upload are kept as well.
+    fn clear_committed(
+        &self,
+        files_directory: &Path,
+        frozen_directory: &Path,
+        paths: &BTreeSet<PathBuf>,
+        deleted_paths: &BTreeSet<PathBuf>,
+    ) -> RusticResult<()> {
+        for path in paths {
+            if fs::symlink_metadata(frozen_directory.join(path)).is_ok() {
+                continue;
+            }
+            let live = files_directory.join(path);
+            let metadata = match fs::symlink_metadata(&live) {
+                Ok(metadata) => metadata,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to read metadata of staged path `{live}`.",
+                        err,
+                    )
+                    .attach_context("path", live.display().to_string()));
+                }
+            };
+            if metadata.is_dir() {
+                // Only remove the directory if no concurrent write added
+                // entries to it.
+                match fs::remove_dir(&live) {
+                    Ok(()) => {}
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                        ) => {}
+                    Err(err) => {
+                        return Err(RusticError::with_source(
+                            ErrorKind::InputOutput,
+                            "Failed to remove staged directory `{live}`.",
+                            err,
+                        )
+                        .attach_context("path", live.display().to_string()));
+                    }
+                }
+            } else {
+                fs::remove_file(&live).map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to remove staged file `{live}`.",
+                        err,
+                    )
+                    .attach_context("path", live.display().to_string())
+                })?;
+            }
+            remove_empty_parents(&live, files_directory);
+        }
+
+        for path in deleted_paths {
+            let marker = self.deleted_directory().join(path);
+            match fs::remove_file(&marker) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to remove deletion marker `{marker}`.",
+                        err,
+                    )
+                    .attach_context("path", marker.display().to_string()));
+                }
+            }
+            remove_empty_parents(&marker, &self.deleted_directory());
+        }
+        Ok(())
     }
 
     /// Builds the node for a staged file, storing its contents as data blobs.
@@ -787,6 +884,20 @@ fn staged_symlink(_target: &Path, _link: &Path) -> RusticResult<()> {
         ErrorKind::Unsupported,
         "Symlinks are not supported on this platform.",
     ))
+}
+
+/// Removes empty parent directories of `path` up to, but not including, `base`.
+fn remove_empty_parents(path: &Path, base: &Path) {
+    let mut current = path.parent();
+    while let Some(parent) = current {
+        if parent == base || !parent.starts_with(base) {
+            break;
+        }
+        if fs::remove_dir(parent).is_err() {
+            break;
+        }
+        current = parent.parent();
+    }
 }
 
 /// Collects all files below `directory` as paths relative to it.
