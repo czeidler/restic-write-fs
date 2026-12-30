@@ -114,13 +114,16 @@ fn add_after_remove_restores_the_file() -> RusticResult<()> {
 
     let cache = Cache::new(staging.path().join("cache"))?;
     let frozen = staging.path().join("frozen");
-    let committed = stage.commit(
-        &test.repo,
-        &stage.files_directory(),
-        &frozen,
-        &cache,
-        &existing,
-    )?;
+    let committed = stage
+        .commit(
+            &test.repo,
+            &stage.files_directory(),
+            &frozen,
+            &cache,
+            &existing,
+            true,
+        )?
+        .unwrap();
     test.refresh()?;
     assert_eq!(test.contents(&committed, "file.txt")?, "replacement");
     Ok(())
@@ -153,7 +156,16 @@ fn commit_adds_empty_directories() -> RusticResult<()> {
 
     let cache = Cache::new(staging.path().join("cache"))?;
     let frozen = staging.path().join("frozen");
-    let committed = stage.commit(&test.repo, &stage.files_directory(), &frozen, &cache, &base)?;
+    let committed = stage
+        .commit(
+            &test.repo,
+            &stage.files_directory(),
+            &frozen,
+            &cache,
+            &base,
+            true,
+        )?
+        .unwrap();
     test.refresh()?;
 
     let root = test
@@ -204,7 +216,16 @@ fn commit_tags_snapshot_with_device_and_parents() -> RusticResult<()> {
 
     let cache = Cache::new(staging.path().join("cache"))?;
     let frozen = staging.path().join("frozen");
-    let committed = stage.commit(&test.repo, &stage.files_directory(), &frozen, &cache, &base)?;
+    let committed = stage
+        .commit(
+            &test.repo,
+            &stage.files_directory(),
+            &frozen,
+            &cache,
+            &base,
+            true,
+        )?
+        .unwrap();
     test.refresh()?;
 
     let stored = test
@@ -239,7 +260,16 @@ fn commit_prefers_frozen_files_and_fills_cache() -> RusticResult<()> {
     fs::rename(&live, frozen.join("file.txt")).unwrap();
     assert!(!live.exists());
 
-    let snapshot = stage.commit(&test.repo, &stage.files_directory(), &frozen, &cache, &base)?;
+    let snapshot = stage
+        .commit(
+            &test.repo,
+            &stage.files_directory(),
+            &frozen,
+            &cache,
+            &base,
+            true,
+        )?
+        .unwrap();
     test.refresh()?;
 
     assert_eq!(test.contents(&snapshot, "file.txt")?, "modified contents");
@@ -283,13 +313,16 @@ fn unfreeze_splits_frozen_file_into_own_cache() -> RusticResult<()> {
     file.freeze(&stage, &frozen_dir)?;
 
     // Upload the frozen file, which also fills the cache.
-    let snapshot = stage.commit(
-        &test.repo,
-        &stage.files_directory(),
-        &frozen_dir,
-        &upload_cache,
-        &base,
-    )?;
+    let snapshot = stage
+        .commit(
+            &test.repo,
+            &stage.files_directory(),
+            &frozen_dir,
+            &upload_cache,
+            &base,
+            true,
+        )?
+        .unwrap();
     test.refresh()?;
 
     // Use a *fresh*, empty cache to prove unfreeze fills it from the frozen file.

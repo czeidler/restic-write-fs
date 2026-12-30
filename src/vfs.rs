@@ -1,6 +1,6 @@
 use std::fs;
 
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
@@ -248,6 +248,9 @@ pub struct Vfs {
     /// Staging area for modified files. Not yet used by the read-only paths.
     staging_area: SparseStage,
     open_files: RwLock<BTreeMap<u64, VFSFile>>,
+
+    /// Serialize operations like snapshot and sync
+    ops_lock: Mutex<()>,
 }
 
 /// Metadata persisted in `{staging_directory}/manifest.json`.
@@ -315,6 +318,7 @@ impl Vfs {
             cache,
             staging_area,
             open_files,
+            ops_lock: Mutex::new(()),
         })
     }
 
@@ -499,6 +503,11 @@ impl Vfs {
     /// * If a file could not be frozen or unfrozen.
     /// * If the snapshot could not be created.
     pub fn snapshot(&self) -> RusticResult<rustic_core::repofile::SnapshotFile> {
+        let _ops_guard = self.ops_lock.lock().unwrap();
+        self.snapshot_internal()
+    }
+
+    fn snapshot_internal(&self) -> RusticResult<rustic_core::repofile::SnapshotFile> {
         let frozen_directory = self.staging_area.staging_directory().join("frozen");
 
         // Freeze open staged files and remember which paths were frozen.
@@ -509,19 +518,23 @@ impl Vfs {
             }
         }
 
-        let existing_snapshot = self.snapshot.read().unwrap();
+        let existing_snapshot = self.snapshot.read().unwrap().clone();
         let snapshot = self.staging_area.commit(
             &self.repo(),
             &self.staging_area.files_directory(),
             &frozen_directory,
             &self.cache,
             &existing_snapshot,
+            true,
         )?;
-        drop(existing_snapshot);
         self.refresh_repo()?;
 
-        *self.snapshot.write().unwrap() = snapshot.clone();
-        self.refresh_snapshots(&snapshot)?;
+        if let Some(snapshot) = snapshot.clone() {
+            let mut self_snapshot = self.snapshot.write().unwrap();
+            self.refresh_snapshots(&snapshot)?;
+            *self_snapshot = snapshot;
+        }
+        let snapshot = snapshot.unwrap_or(existing_snapshot);
 
         // Unfreeze the handles. Files without concurrent writes fall back to the
         // freshly committed content, served from the cache.
@@ -546,8 +559,10 @@ impl Vfs {
     }
 
     pub fn sync(&self, snapshot: bool) -> RusticResult<rustic_core::repofile::SnapshotFile> {
+        let _ops_guard = self.ops_lock.lock().unwrap();
+
         if snapshot {
-            self.snapshot()?;
+            self.snapshot_internal()?;
         }
         let (tree, parents) = merge_branches(&self.repo(), &self.device_id)?;
         self.refresh_repo()?;

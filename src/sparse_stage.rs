@@ -500,7 +500,8 @@ impl SparseStage {
         frozen_directory: &Path,
         cache: &crate::cache::Cache,
         parent: &SnapshotFile,
-    ) -> RusticResult<SnapshotFile> {
+        skip_unmodified: bool,
+    ) -> RusticResult<Option<SnapshotFile>> {
         let mut summary = SnapshotSummary::default();
         let mut editor = TreeEditor::new(repo, parent.tree)?;
 
@@ -559,14 +560,17 @@ impl SparseStage {
             }
         }
 
-        let (_, _tree_id) = editor.build(&mut summary)?;
+        let (_, tree_id) = editor.build(&mut summary)?;
+        if skip_unmodified && tree_id == parent.tree {
+            return Ok(None);
+        }
 
         let mut snapshot = parent.clone();
         snapshot.id = Default::default();
         snapshot.original = Some(parent.id);
         snapshot.parent = Some(parent.id);
         snapshot.parents = vec![parent.id];
-        snapshot.tree = _tree_id;
+        snapshot.tree = tree_id;
         snapshot.tags.add(format!("device:{}", self.id));
         // Ensure the new snapshot sorts strictly after the base snapshot, so it
         // is always newer than the snapshot it was derived from.
@@ -598,7 +602,7 @@ impl SparseStage {
                 "Inserted snapshot not found",
             ))?
             .clone();
-        Ok(insert_snapshot)
+        Ok(Some(insert_snapshot))
     }
 
     /// Builds the node for a staged file, storing its contents as data blobs.
