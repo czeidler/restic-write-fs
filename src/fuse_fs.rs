@@ -12,7 +12,7 @@ use rustic_core::{
 use fuse_mt::{
     CallbackResult, CreatedEntry, DirectoryEntry, FileAttr, FileType, FilesystemMT, RequestInfo,
     ResultCreate, ResultData, ResultEmpty, ResultEntry, ResultOpen, ResultReaddir, ResultSlice,
-    ResultWrite, ResultXattr, Xattr,
+    ResultStatfs, ResultWrite, ResultXattr, Xattr,
 };
 
 use crate::vfs::{FilePolicy, Vfs};
@@ -43,8 +43,18 @@ impl FuseFS {
     fn dir_entries_from_path(&self, path: &Path) -> Result<Vec<Node>, i32> {
         self.vfs
             .dir_entries_from_path(path)
-            .map_err(|_| libc::ENOENT)
+            .map_err(|err| log_err("readdir", path, err, libc::ENOENT))
     }
+}
+
+fn log_err(op: &str, path: &Path, err: impl std::fmt::Display, code: i32) -> i32 {
+    log::error!("{op} failed for `{}`: {err} (errno {code})", path.display());
+    code
+}
+
+fn not_implemented<T>(op: &str, path: &Path) -> Result<T, i32> {
+    log::error!("{op} is not implemented yet (path `{}`)", path.display());
+    Err(libc::ENOSYS)
 }
 
 fn node_type_to_filetype(node_type: &NodeType) -> FileType {
@@ -99,8 +109,19 @@ fn metadata_to_file_attr(meta: &Metadata, node_type: &NodeType, now: SystemTime)
 }
 
 impl FilesystemMT for FuseFS {
+    fn init(&self, _req: RequestInfo) -> ResultEmpty {
+        Ok(())
+    }
+
+    fn destroy(&self) {
+        log::info!("destroy called");
+    }
+
     fn getattr(&self, _req: RequestInfo, path: &Path, _fh: Option<u64>) -> ResultEntry {
-        let (meta, node_type) = self.vfs.getattr(path).map_err(|_| libc::ENOENT)?;
+        let (meta, node_type) = self
+            .vfs
+            .getattr(path)
+            .map_err(|err| log_err("getattr", path, err, libc::ENOENT))?;
         Ok((
             Duration::from_secs(1),
             metadata_to_file_attr(&meta, &node_type, self.now),
@@ -109,8 +130,36 @@ impl FilesystemMT for FuseFS {
 
     #[cfg(not(windows))]
     fn readlink(&self, _req: RequestInfo, path: &Path) -> ResultData {
-        let target = self.vfs.readlink(path).map_err(|_| libc::ENOENT)?;
+        let target = self
+            .vfs
+            .readlink(path)
+            .map_err(|err| log_err("readlink", path, err, libc::ENOENT))?;
         Ok(target.into_bytes())
+    }
+
+    fn chmod(&self, _req: RequestInfo, path: &Path, _fh: Option<u64>, _mode: u32) -> ResultEmpty {
+        not_implemented("chmod", path)
+    }
+
+    fn chown(
+        &self,
+        _req: RequestInfo,
+        path: &Path,
+        _fh: Option<u64>,
+        _uid: Option<u32>,
+        _gid: Option<u32>,
+    ) -> ResultEmpty {
+        not_implemented("chown", path)
+    }
+
+    fn truncate(
+        &self,
+        _req: RequestInfo,
+        path: &Path,
+        _fh: Option<u64>,
+        _size: u64,
+    ) -> ResultEmpty {
+        not_implemented("truncate", path)
     }
 
     fn utimens(
@@ -121,12 +170,13 @@ impl FilesystemMT for FuseFS {
         _atime: Option<SystemTime>,
         _mtime: Option<SystemTime>,
     ) -> ResultEmpty {
-        self.vfs.touch(path).map_err(|_| {
-            if self.vfs.getattr(path).is_ok() {
+        self.vfs.touch(path).map_err(|err| {
+            let code = if self.vfs.getattr(path).is_ok() {
                 libc::EIO
             } else {
                 libc::ENOENT
-            }
+            };
+            log_err("utimens", path, err, code)
         })?;
         Ok(())
     }
@@ -135,10 +185,14 @@ impl FilesystemMT for FuseFS {
         if matches!(self.file_policy, FilePolicy::Forbidden) {
             return Err(libc::ENOTSUP);
         }
-        if let Some(fh) = self.vfs.open(path).map_err(|_| libc::ENOSYS)? {
-            return Ok((fh, 0));
+        match self.vfs.open(path) {
+            Ok(Some(fh)) => Ok((fh, 0)),
+            Ok(None) => {
+                log::error!("open failed for `{}`: not found", path.display());
+                Err(libc::ENOENT)
+            }
+            Err(err) => Err(log_err("open", path, err, libc::ENOSYS)),
         }
-        return Err(libc::ENOENT);
     }
 
     fn create(
@@ -153,8 +207,14 @@ impl FilesystemMT for FuseFS {
             return Err(libc::ENOTSUP);
         }
         let path = parent.join(name);
-        let fh = self.vfs.create(&path).map_err(|_| libc::EEXIST)?;
-        let (meta, node_type) = self.vfs.getattr(&path).map_err(|_| libc::ENOENT)?;
+        let fh = self
+            .vfs
+            .create(&path)
+            .map_err(|err| log_err("create", &path, err, libc::EEXIST))?;
+        let (meta, node_type) = self
+            .vfs
+            .getattr(&path)
+            .map_err(|err| log_err("create/getattr", &path, err, libc::ENOENT))?;
         Ok(CreatedEntry {
             ttl: Duration::from_secs(1),
             attr: metadata_to_file_attr(&meta, &node_type, self.now),
@@ -179,31 +239,39 @@ impl FilesystemMT for FuseFS {
     fn read(
         &self,
         _req: RequestInfo,
-        _path: &Path,
+        path: &Path,
         fh: u64,
         offset: u64,
         size: u32,
         callback: impl FnOnce(ResultSlice<'_>) -> CallbackResult,
     ) -> CallbackResult {
-        if let Ok(offset_usize) = usize::try_from(offset)
-            && let Ok(data) = self
-                .vfs
-                .read(fh, offset_usize, size as usize)
-                .map_err(|_| libc::ENOSYS)
-        {
-            if let Some(data) = data {
-                return callback(Ok(&data));
-            } else {
-                return callback(Err(libc::EBADF));
+        let offset_usize = match usize::try_from(offset) {
+            Ok(offset) => offset,
+            Err(err) => {
+                log::error!(
+                    "read failed for `{}` (fh {fh}): invalid offset {offset}: {err}",
+                    path.display()
+                );
+                return callback(Err(libc::EINVAL));
             }
+        };
+        match self.vfs.read(fh, offset_usize, size as usize) {
+            Ok(Some(data)) => callback(Ok(&data)),
+            Ok(None) => {
+                log::error!(
+                    "read failed for `{}` (fh {fh}): bad file handle",
+                    path.display()
+                );
+                callback(Err(libc::EBADF))
+            }
+            Err(err) => callback(Err(log_err("read", path, err, libc::ENOSYS))),
         }
-        callback(Err(libc::ENOSYS))
     }
 
     fn write(
         &self,
         _req: RequestInfo,
-        _path: &Path,
+        path: &Path,
         fh: u64,
         offset: u64,
         data: Vec<u8>,
@@ -212,11 +280,36 @@ impl FilesystemMT for FuseFS {
         if matches!(self.file_policy, FilePolicy::Forbidden) {
             return Err(libc::ENOTSUP);
         }
-        let offset = usize::try_from(offset).map_err(|_| libc::EINVAL)?;
-        match self.vfs.write(fh, offset, data).map_err(|_| libc::EIO)? {
+        let offset = usize::try_from(offset).map_err(|err| {
+            log_err(
+                "write",
+                path,
+                format!("invalid offset {offset}: {err}"),
+                libc::EINVAL,
+            )
+        })?;
+        match self
+            .vfs
+            .write(fh, offset, data)
+            .map_err(|err| log_err("write", path, err, libc::EIO))?
+        {
             Some(written) => Ok(written),
-            None => Err(libc::EIO),
+            None => {
+                log::error!(
+                    "write failed for `{}` (fh {fh}): bad file handle",
+                    path.display()
+                );
+                Err(libc::EIO)
+            }
         }
+    }
+
+    fn flush(&self, _req: RequestInfo, path: &Path, _fh: u64, _lock_owner: u64) -> ResultEmpty {
+        not_implemented("flush", path)
+    }
+
+    fn fsync(&self, _req: RequestInfo, path: &Path, _fh: u64, _datasync: bool) -> ResultEmpty {
+        not_implemented("fsync", path)
     }
 
     fn opendir(&self, _req: RequestInfo, _path: &Path, _flags: u32) -> ResultOpen {
@@ -240,16 +333,42 @@ impl FilesystemMT for FuseFS {
         Ok(())
     }
 
+    fn fsyncdir(&self, _req: RequestInfo, path: &Path, _fh: u64, _datasync: bool) -> ResultEmpty {
+        not_implemented("fsyncdir", path)
+    }
+
+    fn statfs(&self, _req: RequestInfo, path: &Path) -> ResultStatfs {
+        not_implemented("statfs", path)
+    }
+
     fn unlink(&self, _req: RequestInfo, parent: &Path, name: &OsStr) -> ResultEmpty {
         let path = parent.join(name);
-        self.vfs.unlink(&path).map_err(|_| libc::ENOENT)?;
+        self.vfs
+            .unlink(&path)
+            .map_err(|err| log_err("unlink", &path, err, libc::ENOENT))?;
         Ok(())
+    }
+
+    fn mknod(
+        &self,
+        _req: RequestInfo,
+        parent: &Path,
+        name: &OsStr,
+        _mode: u32,
+        _rdev: u32,
+    ) -> ResultEntry {
+        not_implemented("mknod", &parent.join(name))
     }
 
     fn mkdir(&self, _req: RequestInfo, parent: &Path, name: &OsStr, _mode: u32) -> ResultEntry {
         let path = parent.join(name);
-        self.vfs.mkdir(&path).map_err(|_| libc::EEXIST)?;
-        let (meta, node_type) = self.vfs.getattr(&path).map_err(|_| libc::ENOENT)?;
+        self.vfs
+            .mkdir(&path)
+            .map_err(|err| log_err("mkdir", &path, err, libc::EEXIST))?;
+        let (meta, node_type) = self
+            .vfs
+            .getattr(&path)
+            .map_err(|err| log_err("mkdir/getattr", &path, err, libc::ENOENT))?;
         Ok((
             Duration::from_secs(1),
             metadata_to_file_attr(&meta, &node_type, self.now),
@@ -258,7 +377,9 @@ impl FilesystemMT for FuseFS {
 
     fn rmdir(&self, _req: RequestInfo, parent: &Path, name: &OsStr) -> ResultEmpty {
         let path = parent.join(name);
-        self.vfs.rmdir(&path).map_err(|_| libc::ENOENT)?;
+        self.vfs
+            .rmdir(&path)
+            .map_err(|err| log_err("rmdir", &path, err, libc::ENOENT))?;
         Ok(())
     }
 
@@ -270,12 +391,35 @@ impl FilesystemMT for FuseFS {
         target: &Path,
     ) -> ResultEntry {
         let path = parent.join(name);
-        self.vfs.symlink(&path, target).map_err(|_| libc::EEXIST)?;
-        let (meta, node_type) = self.vfs.getattr(&path).map_err(|_| libc::ENOENT)?;
+        self.vfs
+            .symlink(&path, target)
+            .map_err(|err| log_err("symlink", &path, err, libc::EEXIST))?;
+        let (meta, node_type) = self
+            .vfs
+            .getattr(&path)
+            .map_err(|err| log_err("symlink/getattr", &path, err, libc::ENOENT))?;
         Ok((
             Duration::from_secs(1),
             metadata_to_file_attr(&meta, &node_type, self.now),
         ))
+    }
+
+    fn rename(
+        &self,
+        _req: RequestInfo,
+        parent: &Path,
+        name: &OsStr,
+        newparent: &Path,
+        newname: &OsStr,
+    ) -> ResultEmpty {
+        let path = parent.join(name);
+        let new_path = newparent.join(newname);
+        log::error!(
+            "rename is not implemented yet (`{}` -> `{}`)",
+            path.display(),
+            new_path.display()
+        );
+        Err(libc::ENOSYS)
     }
 
     fn link(
@@ -286,8 +430,13 @@ impl FilesystemMT for FuseFS {
         newname: &OsStr,
     ) -> ResultEntry {
         let new_path = newparent.join(newname);
-        self.vfs.link(path, &new_path).map_err(|_| libc::EEXIST)?;
-        let (meta, node_type) = self.vfs.getattr(&new_path).map_err(|_| libc::ENOENT)?;
+        self.vfs
+            .link(path, &new_path)
+            .map_err(|err| log_err("link", &new_path, err, libc::EEXIST))?;
+        let (meta, node_type) = self
+            .vfs
+            .getattr(&new_path)
+            .map_err(|err| log_err("link/getattr", &new_path, err, libc::ENOENT))?;
         Ok((
             Duration::from_secs(1),
             metadata_to_file_attr(&meta, &node_type, self.now),
@@ -295,7 +444,10 @@ impl FilesystemMT for FuseFS {
     }
 
     fn listxattr(&self, _req: RequestInfo, path: &Path, size: u32) -> ResultXattr {
-        let names = self.vfs.listxattr(path).map_err(|_| libc::ENOENT)?;
+        let names = self
+            .vfs
+            .listxattr(path)
+            .map_err(|err| log_err("listxattr", path, err, libc::ENOENT))?;
         let xattrs = names
             .into_iter()
             // convert into null-terminated [u8]
@@ -312,8 +464,19 @@ impl FilesystemMT for FuseFS {
     }
 
     fn getxattr(&self, _req: RequestInfo, path: &Path, name: &OsStr, size: u32) -> ResultXattr {
-        match self.vfs.getxattr(path, name).map_err(|_| libc::ENOENT)? {
-            None => Err(libc::ENOSYS),
+        match self
+            .vfs
+            .getxattr(path, name)
+            .map_err(|err| log_err("getxattr", path, err, libc::ENOENT))?
+        {
+            None => {
+                log::error!(
+                    "getxattr failed for `{}`: attribute `{}` not found",
+                    path.display(),
+                    name.to_string_lossy()
+                );
+                Err(libc::ENOSYS)
+            }
             Some(value) => {
                 if size == 0 {
                     let len = u32::try_from(value.len()).unwrap_or(u32::MAX);
@@ -323,6 +486,14 @@ impl FilesystemMT for FuseFS {
                 }
             }
         }
+    }
+
+    fn removexattr(&self, _req: RequestInfo, path: &Path, _name: &OsStr) -> ResultEmpty {
+        not_implemented("removexattr", path)
+    }
+
+    fn access(&self, _req: RequestInfo, path: &Path, _mask: u32) -> ResultEmpty {
+        not_implemented("access", path)
     }
 
     fn setxattr(
@@ -336,7 +507,7 @@ impl FilesystemMT for FuseFS {
     ) -> ResultEmpty {
         self.vfs
             .setxattr(path, name, value)
-            .map_err(|_| libc::ENOENT)?;
+            .map_err(|err| log_err("setxattr", path, err, libc::ENOENT))?;
         Ok(())
     }
 }
