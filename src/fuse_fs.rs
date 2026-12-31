@@ -152,14 +152,11 @@ impl FilesystemMT for FuseFS {
         not_implemented("chown", path)
     }
 
-    fn truncate(
-        &self,
-        _req: RequestInfo,
-        path: &Path,
-        _fh: Option<u64>,
-        _size: u64,
-    ) -> ResultEmpty {
-        not_implemented("truncate", path)
+    fn truncate(&self, _req: RequestInfo, path: &Path, fh: Option<u64>, size: u64) -> ResultEmpty {
+        self.vfs
+            .truncate(path, fh, size)
+            .map_err(|err| log_err("truncate", path, err, libc::EIO))?;
+        Ok(())
     }
 
     fn utimens(
@@ -338,7 +335,20 @@ impl FilesystemMT for FuseFS {
     }
 
     fn statfs(&self, _req: RequestInfo, path: &Path) -> ResultStatfs {
-        not_implemented("statfs", path)
+        let stats = self
+            .vfs
+            .statfs()
+            .map_err(|err| log_err("statfs", path, err, libc::EIO))?;
+        Ok(fuse_mt::Statfs {
+            blocks: stats.blocks,
+            bfree: stats.bfree,
+            bavail: stats.bavail,
+            files: stats.files,
+            ffree: stats.ffree,
+            bsize: stats.bsize,
+            namelen: stats.namelen,
+            frsize: stats.frsize,
+        })
     }
 
     fn unlink(&self, _req: RequestInfo, parent: &Path, name: &OsStr) -> ResultEmpty {
@@ -492,8 +502,11 @@ impl FilesystemMT for FuseFS {
         not_implemented("removexattr", path)
     }
 
-    fn access(&self, _req: RequestInfo, path: &Path, _mask: u32) -> ResultEmpty {
-        not_implemented("access", path)
+    fn access(&self, _req: RequestInfo, path: &Path, mask: u32) -> ResultEmpty {
+        self.vfs
+            .access(path, mask)
+            .map_err(|err| log_err("access", path, err, libc::EACCES))?;
+        Ok(())
     }
 
     fn setxattr(

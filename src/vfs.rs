@@ -235,6 +235,80 @@ pub enum FilePolicy {
 
 type IndexedRepo = Repository<IndexedFullStatus>;
 
+/// POSIX `W_OK` access mode bit.
+const ACCESS_W_OK: u32 = 2;
+
+/// Filesystem statistics returned by [`Vfs::statfs`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VfsStatfs {
+    /// Total data blocks in the filesystem.
+    pub blocks: u64,
+    /// Free blocks in the filesystem.
+    pub bfree: u64,
+    /// Free blocks available to unprivileged users.
+    pub bavail: u64,
+    /// Total file nodes in the filesystem.
+    pub files: u64,
+    /// Free file nodes in the filesystem.
+    pub ffree: u64,
+    /// Optimal transfer block size.
+    pub bsize: u32,
+    /// Maximum length of filenames.
+    pub namelen: u32,
+    /// Fragment size.
+    pub frsize: u32,
+}
+
+/// Reads filesystem statistics for the filesystem containing `path`.
+#[cfg(unix)]
+fn statfs_of(path: &Path) -> RusticResult<VfsStatfs> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|err| {
+        RusticError::with_source(
+            ErrorKind::InvalidInput,
+            "Path `{path}` contains a null byte.",
+            err,
+        )
+        .attach_context("path", path.display().to_string())
+    })?;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `c_path` is a valid null-terminated string and `stats` is a
+    // valid pointer to uninitialized memory of the correct type.
+    let result = unsafe { libc::statvfs(c_path.as_ptr(), stats.as_mut_ptr()) };
+    if result != 0 {
+        return Err(RusticError::with_source(
+            ErrorKind::InputOutput,
+            "Failed to read filesystem statistics of `{path}`.",
+            std::io::Error::last_os_error(),
+        )
+        .attach_context("path", path.display().to_string()));
+    }
+    // SAFETY: `statvfs` succeeded and initialized `stats`.
+    let stats = unsafe { stats.assume_init() };
+    Ok(VfsStatfs {
+        blocks: stats.f_blocks,
+        bfree: stats.f_bfree,
+        bavail: stats.f_bavail,
+        files: stats.f_files,
+        ffree: stats.f_ffree,
+        bsize: u32::try_from(stats.f_bsize).unwrap_or(u32::MAX),
+        namelen: u32::try_from(stats.f_namemax).unwrap_or(u32::MAX),
+        frsize: u32::try_from(stats.f_frsize).unwrap_or(u32::MAX),
+    })
+}
+
+#[cfg(not(unix))]
+fn statfs_of(_path: &Path) -> RusticResult<VfsStatfs> {
+    Ok(VfsStatfs {
+        bsize: 4096,
+        namelen: 255,
+        frsize: 4096,
+        ..VfsStatfs::default()
+    })
+}
+
 #[derive(Debug)]
 /// A virtual file system which offers repository contents
 pub struct Vfs {
@@ -985,13 +1059,8 @@ impl Vfs {
     pub fn read(&self, fh: u64, offset: usize, size: usize) -> RusticResult<Option<Bytes>> {
         let frozen_directory = self.staging_area.staging_directory().join("frozen");
         if let Some(file) = self.open_files.read().unwrap().get(&fh) {
-            let data = file.read_file_at(
-                &self.repo(),
-                &self.cache,
-                &frozen_directory,
-                offset,
-                size,
-            )?;
+            let data =
+                file.read_file_at(&self.repo(), &self.cache, &frozen_directory, offset, size)?;
             return Ok(Some(data));
         } else {
             return Ok(None);
@@ -1016,6 +1085,92 @@ impl Vfs {
             RusticError::with_source(ErrorKind::Internal, "Failed convert usize to u32`", err)
                 .ask_report()
         })?))
+    }
+
+    /// Truncates or extends the file at `path` to `size` bytes.
+    ///
+    /// If `fh` refers to an open file handle, that handle is truncated.
+    /// Otherwise the file is opened, truncated and closed again.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The path of the file to truncate
+    /// * `fh` - An optional open file handle for the file
+    /// * `size` - The new size in bytes
+    ///
+    /// # Errors
+    ///
+    /// * If the path is not within `/current`, does not exist, or is not a file.
+    /// * If the file could not be truncated.
+    pub fn truncate(&self, path: &Path, fh: Option<u64>, size: u64) -> RusticResult<()> {
+        let _relative = self.writable_relative(path)?;
+        let frozen_directory = self.staging_area.staging_directory().join("frozen");
+        if let Some(fh) = fh {
+            let open_files = self.open_files.read().unwrap();
+            if let Some(file) = open_files.get(&fh) {
+                return file.truncate(
+                    &self.repo(),
+                    &self.cache,
+                    &self.staging_area,
+                    &frozen_directory,
+                    size,
+                );
+            }
+        }
+        let fh = self.open(path)?.ok_or_else(|| {
+            RusticError::new(ErrorKind::Vfs, "Path `{path}` is not a file.")
+                .attach_context("path", path.display().to_string())
+        })?;
+        let result = {
+            let open_files = self.open_files.read().unwrap();
+            open_files
+                .get(&fh)
+                .expect("opened file handle is registered")
+                .truncate(
+                    &self.repo(),
+                    &self.cache,
+                    &self.staging_area,
+                    &frozen_directory,
+                    size,
+                )
+        };
+        self.release(fh);
+        result
+    }
+
+    /// Checks whether `path` can be accessed with the given mode.
+    ///
+    /// `mask` uses the POSIX `R_OK`, `W_OK`, `X_OK` and `F_OK` bits. Write
+    /// access is only granted within `/current`.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The path to check
+    /// * `mask` - The access mode bits to check
+    ///
+    /// # Errors
+    ///
+    /// * If the path does not exist.
+    /// * If write access is requested for a read-only path.
+    pub fn access(&self, path: &Path, mask: u32) -> RusticResult<()> {
+        self.getattr(path)?;
+        if mask & ACCESS_W_OK != 0 && self.current_relative(path).is_none() {
+            return Err(RusticError::new(
+                ErrorKind::Unsupported,
+                "Path `{path}` is read-only; only `/current` can be modified.",
+            )
+            .attach_context("path", path.display().to_string()));
+        }
+        Ok(())
+    }
+
+    /// Returns statistics of the filesystem backing the staging area.
+    ///
+    /// # Errors
+    ///
+    /// * If the filesystem statistics could not be read.
+    pub fn statfs(&self) -> RusticResult<VfsStatfs> {
+        statfs_of(self.staging_area.staging_directory())
     }
 
     /// Get the metadata and node type for the specified path.

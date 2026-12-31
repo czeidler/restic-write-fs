@@ -784,3 +784,87 @@ fn closed_staged_file_can_be_edited_during_snapshot() -> RusticResult<()> {
     assert_eq!(live, b"second");
     Ok(())
 }
+
+#[test]
+fn truncate_shrinks_and_extends_staged_file() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    // Truncate a repository file without an open handle.
+    vfs.truncate(Path::new("/current/file.txt"), None, 4)?;
+    let (meta, _) = vfs.getattr(Path::new("/current/file.txt"))?;
+    assert_eq!(meta.size, 4);
+    let fh = vfs.open(Path::new("/current/file.txt"))?.expect("file handle");
+    let data = vfs.read(fh, 0, 64)?.expect("read data");
+    assert_eq!(&data[..], b"orig");
+    vfs.release(fh);
+
+    // Extend the file through an open handle.
+    let fh = vfs.open(Path::new("/current/file.txt"))?.expect("file handle");
+    vfs.truncate(Path::new("/current/file.txt"), Some(fh), 8)?;
+    let data = vfs.read(fh, 0, 64)?.expect("read data");
+    assert_eq!(&data[..], b"orig\0\0\0\0");
+    vfs.release(fh);
+
+    // Read-only paths cannot be truncated.
+    let snapshot_name = vfs
+        .dir_entries_from_path(Path::new("/snapshots"))?
+        .into_iter()
+        .map(|node| node.name().into_owned())
+        .next()
+        .expect("snapshot entry");
+    let readonly = Path::new("/snapshots").join(snapshot_name).join("file.txt");
+    assert!(vfs.truncate(&readonly, None, 0).is_err());
+    Ok(())
+}
+
+#[test]
+fn access_checks_existence_and_write_permission() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    // F_OK (0) only checks existence.
+    vfs.access(Path::new("/current/file.txt"), 0)?;
+    vfs.access(Path::new("/current"), 0)?;
+    assert!(vfs.access(Path::new("/current/missing"), 0).is_err());
+
+    // Write access is allowed within /current.
+    vfs.access(Path::new("/current/file.txt"), 2)?;
+
+    // Write access is denied for read-only trees.
+    let snapshot_name = vfs
+        .dir_entries_from_path(Path::new("/snapshots"))?
+        .into_iter()
+        .map(|node| node.name().into_owned())
+        .next()
+        .expect("snapshot entry");
+    let readonly = Path::new("/snapshots").join(snapshot_name).join("file.txt");
+    vfs.access(&readonly, 0)?;
+    assert!(vfs.access(&readonly, 2).is_err());
+    Ok(())
+}
+
+#[test]
+fn statfs_reports_filesystem_statistics() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    let stats = vfs.statfs()?;
+    assert!(stats.bsize > 0);
+    assert!(stats.frsize > 0);
+    assert!(stats.namelen > 0);
+    assert!(stats.blocks > 0);
+    Ok(())
+}

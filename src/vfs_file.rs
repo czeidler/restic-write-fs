@@ -195,6 +195,83 @@ impl VFSFile {
             .attach_context("path", self.path.display().to_string()));
         }
         let mut file = self.file.write().unwrap();
+        self.ensure_write_file(repo, cache, staging_area, frozen_directory, &mut file)?;
+        let VFSOpenFile::WriteFile(file) = &mut *file else {
+            unreachable!("file was upgraded to a WriteFile");
+        };
+        file.seek(SeekFrom::Start(offset as u64)).map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to seek in staged file.",
+                err,
+            )
+        })?;
+        file.write_all(data).map_err(|err| {
+            RusticError::with_source(ErrorKind::InputOutput, "Failed to write staged file.", err)
+        })?;
+        Ok(data.len())
+    }
+
+    /// Truncates or extends the file to `size` bytes.
+    ///
+    /// Like [`VFSFile::write_file_at`], the file is upgraded to a staged file
+    /// on the first modification.
+    ///
+    /// # Arguments
+    ///
+    /// * `repo` - The repository to read uncached blobs from
+    /// * `cache` - The cache to read blobs from
+    /// * `staging_area` - The staging area holding modified files
+    /// * `frozen_directory` - The directory holding frozen files
+    /// * `size` - The new size in bytes
+    ///
+    /// # Errors
+    ///
+    /// * If the file could not be upgraded to a staged file.
+    /// * If the file could not be truncated.
+    pub fn truncate<S: IndexedFull>(
+        &self,
+        repo: &Repository<S>,
+        cache: &Cache,
+        staging_area: &SparseStage,
+        frozen_directory: &Path,
+        size: u64,
+    ) -> RusticResult<()> {
+        if !self.writable {
+            return Err(RusticError::new(
+                ErrorKind::Unsupported,
+                "Cannot truncate read-only file `{path}`.",
+            )
+            .attach_context("path", self.path.display().to_string()));
+        }
+        let mut file = self.file.write().unwrap();
+        self.ensure_write_file(repo, cache, staging_area, frozen_directory, &mut file)?;
+        let VFSOpenFile::WriteFile(file) = &mut *file else {
+            unreachable!("file was upgraded to a WriteFile");
+        };
+        file.set_len(size).map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to truncate staged file.",
+                err,
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Upgrades the file to a writable staged file.
+    ///
+    /// A [`VFSOpenFile::ReadFile`] is copied from the repository into the
+    /// staging area. A frozen file is copied back into the live staging area
+    /// first, so an in-flight upload keeps its copy unchanged.
+    fn ensure_write_file<S: IndexedFull>(
+        &self,
+        repo: &Repository<S>,
+        cache: &Cache,
+        staging_area: &SparseStage,
+        frozen_directory: &Path,
+        file: &mut VFSOpenFile,
+    ) -> RusticResult<()> {
         match &*file {
             VFSOpenFile::ReadFile(open_file) => {
                 let staged = Self::stage_file(repo, cache, staging_area, &self.path, open_file)?;
@@ -247,20 +324,7 @@ impl VFSFile {
             }
             VFSOpenFile::WriteFile(_) => {}
         }
-        let VFSOpenFile::WriteFile(file) = &mut *file else {
-            unreachable!("file was upgraded to a WriteFile");
-        };
-        file.seek(SeekFrom::Start(offset as u64)).map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::InputOutput,
-                "Failed to seek in staged file.",
-                err,
-            )
-        })?;
-        file.write_all(data).map_err(|err| {
-            RusticError::with_source(ErrorKind::InputOutput, "Failed to write staged file.", err)
-        })?;
-        Ok(data.len())
+        Ok(())
     }
 
     /// Freezes the file for an upload to the repository.
@@ -347,10 +411,7 @@ impl VFSFile {
         node: Option<&Node>,
     ) -> RusticResult<()> {
         let mut file = self.file.write().unwrap();
-        if !matches!(
-            &*file,
-            VFSOpenFile::Frozen(_) | VFSOpenFile::FrozenClosed
-        ) {
+        if !matches!(&*file, VFSOpenFile::Frozen(_) | VFSOpenFile::FrozenClosed) {
             return Ok(());
         }
         let live = staging_area.staged_path(&self.path)?;
@@ -453,7 +514,11 @@ struct ContentStartpoints(Vec<usize>);
 /// Reads `length` bytes at `offset` from an open file handle.
 fn read_handle(file: &mut File, offset: usize, length: usize) -> RusticResult<Bytes> {
     file.seek(SeekFrom::Start(offset as u64)).map_err(|err| {
-        RusticError::with_source(ErrorKind::InputOutput, "Failed to seek in staged file.", err)
+        RusticError::with_source(
+            ErrorKind::InputOutput,
+            "Failed to seek in staged file.",
+            err,
+        )
     })?;
     let mut buffer = vec![0; length];
     let mut read = 0;
