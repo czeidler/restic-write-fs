@@ -490,3 +490,32 @@ fn cache_cleanup_evicts_least_recently_used_blobs() -> RusticResult<()> {
     assert!(cache.read_blob(&ids[2])?.is_some());
     Ok(())
 }
+
+#[test]
+fn cache_clean_orphaned_removes_blobs_not_in_snapshot() -> RusticResult<()> {
+    use restic_shared_fs::cache::Cache;
+
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    let snapshot = test.snapshot()?;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::new(dir.path().join("cache"))?;
+
+    let node = test.node(&snapshot, "file.txt").expect("file node");
+    let content = node.content.expect("file content");
+    for id in &content {
+        cache.write_blob(id, b"cached")?;
+    }
+    let orphan: rustic_core::DataId = format!("{:064x}", 42).parse().unwrap();
+    cache.write_blob(&orphan, b"orphan")?;
+
+    let tree = test.repo.get_tree(&snapshot.tree)?;
+    cache.clean_orphaned(&test.repo, &tree)?;
+
+    for id in &content {
+        assert!(cache.read_blob(id)?.is_some());
+    }
+    assert!(cache.read_blob(&orphan)?.is_none());
+    Ok(())
+}

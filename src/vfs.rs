@@ -382,13 +382,18 @@ impl Vfs {
 
         let base_dir = base_dir.into();
         let cache = Cache::new(base_dir.join("cache"))?;
-        cache.cleanup()?;
         let device_id = Self::load_or_create_id(&base_dir)?;
         let staging_area = SparseStage::new(base_dir.join("staging"), &device_id)?;
         let open_files = RwLock::new(BTreeMap::new());
 
         let snapshot = Self::base_snapshot(&repo, &device_id)?;
         let tree = Self::build_tree(&repo, &snapshot)?;
+
+        // Remove blobs which are no longer part of the current snapshot, then
+        // evict the least recently used blobs if the cache is too large.
+        let snapshot_tree = repo.get_tree(&snapshot.tree)?;
+        cache.clean_orphaned(&repo, &snapshot_tree)?;
+        cache.cleanup()?;
 
         Ok(Self {
             tree: RwLock::new(tree),

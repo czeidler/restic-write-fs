@@ -128,6 +128,52 @@ impl Cache {
         }
     }
 
+    /// Removes all cached blobs which are not part of `tree`.
+    ///
+    /// # Arguments
+    ///
+    /// * `repo` - The repository to read the trees from
+    /// * `tree` - The tree whose blobs should be kept
+    ///
+    /// # Errors
+    ///
+    /// * If the cache directory could not be read.
+    /// * If the tree could not be read.
+    /// * If an orphaned blob could not be removed.
+    pub fn clean_orphaned<S: IndexedFull>(
+        &self,
+        repo: &Repository<S>,
+        tree: &Tree,
+    ) -> RusticResult<()> {
+        let mut used = BTreeSet::new();
+        self.collect_tree_blobs(repo, tree, &mut used)?;
+        self.remove_unused_blobs(&used)
+    }
+
+    /// Collects the hashes of all blobs referenced by `tree`.
+    fn collect_tree_blobs<S: IndexedFull>(
+        &self,
+        repo: &Repository<S>,
+        tree: &Tree,
+        used: &mut BTreeSet<String>,
+    ) -> RusticResult<()> {
+        for node in &tree.nodes {
+            if node.is_dir() {
+                if let Some(subtree) = node.subtree {
+                    let subtree = repo.get_tree(&subtree)?;
+                    self.collect_tree_blobs(repo, &subtree, used)?;
+                }
+            } else if node.is_file() {
+                if let Some(content) = &node.content {
+                    for id in content {
+                        used.insert(id.to_hex().as_str().to_string());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Deletes the least recently used blobs until the cache is at most
     /// [`Cache::max_size`] bytes.
     ///
