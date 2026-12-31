@@ -868,3 +868,150 @@ fn statfs_reports_filesystem_statistics() -> RusticResult<()> {
     assert!(stats.blocks > 0);
     Ok(())
 }
+
+#[test]
+fn rename_moves_repository_file() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    vfs.rename(
+        Path::new("/current/file.txt"),
+        Path::new("/current/renamed.txt"),
+    )?;
+
+    assert!(vfs.getattr(Path::new("/current/file.txt")).is_err());
+    let (meta, node_type) = vfs.getattr(Path::new("/current/renamed.txt"))?;
+    assert_eq!(node_type, NodeType::File);
+    assert_eq!(meta.size, "original".len() as u64);
+
+    let fh = vfs
+        .open(Path::new("/current/renamed.txt"))?
+        .expect("file handle");
+    let data = vfs.read(fh, 0, 64)?.expect("read data");
+    assert_eq!(&data[..], b"original");
+    vfs.release(fh);
+
+    // The rename is committed by the next snapshot.
+    vfs.snapshot()?;
+    assert!(vfs.getattr(Path::new("/current/file.txt")).is_err());
+    assert!(vfs.getattr(Path::new("/current/renamed.txt")).is_ok());
+    Ok(())
+}
+
+#[test]
+fn rename_updates_open_handles() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    let fh = vfs
+        .open(Path::new("/current/file.txt"))?
+        .expect("file handle");
+    vfs.write(fh, 0, b"updated!".to_vec())?.expect("written");
+
+    vfs.rename(
+        Path::new("/current/file.txt"),
+        Path::new("/current/renamed.txt"),
+    )?;
+
+    // Writes through the still-open handle land in the renamed file.
+    vfs.write(fh, 8, b"more".to_vec())?.expect("written");
+    vfs.release(fh);
+
+    let fh = vfs
+        .open(Path::new("/current/renamed.txt"))?
+        .expect("file handle");
+    let data = vfs.read(fh, 0, 64)?.expect("read data");
+    assert_eq!(&data[..], b"updated!more");
+    vfs.release(fh);
+
+    vfs.snapshot()?;
+    assert!(vfs.getattr(Path::new("/current/file.txt")).is_err());
+    let (meta, _) = vfs.getattr(Path::new("/current/renamed.txt"))?;
+    assert_eq!(meta.size, "updated!more".len() as u64);
+    Ok(())
+}
+
+#[test]
+fn rename_overwrites_destination() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("a.txt", "aaa");
+    test.write("b.txt", "bbb");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    vfs.rename(Path::new("/current/a.txt"), Path::new("/current/b.txt"))?;
+
+    assert!(vfs.getattr(Path::new("/current/a.txt")).is_err());
+    let fh = vfs.open(Path::new("/current/b.txt"))?.expect("file handle");
+    let data = vfs.read(fh, 0, 64)?.expect("read data");
+    assert_eq!(&data[..], b"aaa");
+    vfs.release(fh);
+
+    vfs.snapshot()?;
+    assert!(vfs.getattr(Path::new("/current/a.txt")).is_err());
+    let (meta, _) = vfs.getattr(Path::new("/current/b.txt"))?;
+    assert_eq!(meta.size, 3);
+    Ok(())
+}
+
+#[test]
+fn rename_directory_moves_children() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("dir/file.txt", "content");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    vfs.rename(Path::new("/current/dir"), Path::new("/current/moved"))?;
+
+    assert!(vfs.getattr(Path::new("/current/dir")).is_err());
+    let (meta, node_type) = vfs.getattr(Path::new("/current/moved/file.txt"))?;
+    assert_eq!(node_type, NodeType::File);
+    assert_eq!(meta.size, "content".len() as u64);
+
+    vfs.snapshot()?;
+    assert!(vfs.getattr(Path::new("/current/dir")).is_err());
+    assert!(vfs.getattr(Path::new("/current/moved/file.txt")).is_ok());
+    Ok(())
+}
+
+#[test]
+fn rename_rejects_read_only_and_invalid_paths() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    assert!(
+        vfs.rename(
+            Path::new("/current/file.txt"),
+            Path::new("/snapshots/file.txt")
+        )
+        .is_err()
+    );
+    assert!(
+        vfs.rename(Path::new("/current/missing"), Path::new("/current/other"))
+            .is_err()
+    );
+    assert!(
+        vfs.rename(
+            Path::new("/current/file.txt"),
+            Path::new("/current/file.txt")
+        )
+        .is_ok()
+    );
+    Ok(())
+}

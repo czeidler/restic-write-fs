@@ -2,7 +2,7 @@ use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::RwLock,
+    sync::{Arc, RwLock},
 };
 
 use bytes::{Bytes, BytesMut};
@@ -16,7 +16,7 @@ use crate::{SparseStage, cache::Cache};
 #[derive(Debug)]
 pub struct VFSFile {
     /// Path of the file within the snapshot.
-    path: PathBuf,
+    path: Arc<RwLock<PathBuf>>,
     /// Whether writes to this file are allowed.
     writable: bool,
     /// Starts as a ReadFile and gets lazyly upgrade to a WriteableFile on the first write
@@ -59,7 +59,7 @@ impl VFSFile {
     ) -> RusticResult<Self> {
         let open_file = CachedOpenFile::from_node(repo, node)?;
         Ok(Self {
-            path: path.into(),
+            path: Arc::new(RwLock::new(path.into())),
             writable: true,
             file: RwLock::new(VFSOpenFile::ReadFile(open_file)),
         })
@@ -73,7 +73,7 @@ impl VFSFile {
     /// * `file` - The open handle of the staged file
     pub fn from_staged_file(path: impl Into<PathBuf>, file: File) -> Self {
         Self {
-            path: path.into(),
+            path: Arc::new(RwLock::new(path.into())),
             writable: true,
             file: RwLock::new(VFSOpenFile::WriteFile(file)),
         }
@@ -86,10 +86,25 @@ impl VFSFile {
     /// finished.
     pub fn frozen_closed(path: impl Into<PathBuf>) -> Self {
         Self {
-            path: path.into(),
+            path: Arc::new(RwLock::new(path.into())),
             writable: true,
             file: RwLock::new(VFSOpenFile::FrozenClosed),
         }
+    }
+
+    /// Creates a file handle sharing the given path object.
+    ///
+    /// All handles of the same file share one path object, so renaming the
+    /// file updates the path of every open handle atomically.
+    pub fn with_path(mut self, path: Arc<RwLock<PathBuf>>) -> Self {
+        self.path = path;
+        self
+    }
+
+    /// Returns the shared path object of this file.
+    #[must_use]
+    pub fn shared_path(&self) -> Arc<RwLock<PathBuf>> {
+        Arc::clone(&self.path)
     }
 
     /// Sets whether writes to this file are allowed.
@@ -107,8 +122,8 @@ impl VFSFile {
 
     /// The path of the file within the snapshot.
     #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
+    pub fn path(&self) -> PathBuf {
+        self.path.read().unwrap().clone()
     }
 
     /// Reads either from WriteFile/Frozen (staging area) or ReadFile (cache or restic)
@@ -134,7 +149,7 @@ impl VFSFile {
         let mut file = self.file.write().unwrap();
         match &mut *file {
             VFSOpenFile::FrozenClosed => {
-                let frozen = frozen_directory.join(&self.path);
+                let frozen = frozen_directory.join(self.path());
                 let mut handle = File::open(&frozen).map_err(|err| {
                     RusticError::with_source(
                         ErrorKind::InputOutput,
@@ -192,7 +207,7 @@ impl VFSFile {
                 ErrorKind::Unsupported,
                 "Cannot write to read-only file `{path}`.",
             )
-            .attach_context("path", self.path.display().to_string()));
+            .attach_context("path", self.path().display().to_string()));
         }
         let mut file = self.file.write().unwrap();
         self.ensure_write_file(repo, cache, staging_area, frozen_directory, &mut file)?;
@@ -242,7 +257,7 @@ impl VFSFile {
                 ErrorKind::Unsupported,
                 "Cannot truncate read-only file `{path}`.",
             )
-            .attach_context("path", self.path.display().to_string()));
+            .attach_context("path", self.path().display().to_string()));
         }
         let mut file = self.file.write().unwrap();
         self.ensure_write_file(repo, cache, staging_area, frozen_directory, &mut file)?;
@@ -274,11 +289,11 @@ impl VFSFile {
     ) -> RusticResult<()> {
         match &*file {
             VFSOpenFile::ReadFile(open_file) => {
-                let staged = Self::stage_file(repo, cache, staging_area, &self.path, open_file)?;
+                let staged = Self::stage_file(repo, cache, staging_area, &self.path(), open_file)?;
                 *file = VFSOpenFile::WriteFile(staged);
             }
             VFSOpenFile::Frozen(frozen) => {
-                let mut staged = staging_area.open_file(&self.path)?;
+                let mut staged = staging_area.open_file(self.path())?;
                 let mut frozen = frozen.try_clone().map_err(|err| {
                     RusticError::with_source(
                         ErrorKind::InputOutput,
@@ -303,7 +318,7 @@ impl VFSFile {
                 *file = VFSOpenFile::WriteFile(staged);
             }
             VFSOpenFile::FrozenClosed => {
-                let frozen = frozen_directory.join(&self.path);
+                let frozen = frozen_directory.join(self.path());
                 let mut frozen = File::open(&frozen).map_err(|err| {
                     RusticError::with_source(
                         ErrorKind::InputOutput,
@@ -312,7 +327,7 @@ impl VFSFile {
                     )
                     .attach_context("frozen", frozen.display().to_string())
                 })?;
-                let mut staged = staging_area.open_file(&self.path)?;
+                let mut staged = staging_area.open_file(self.path())?;
                 std::io::copy(&mut frozen, &mut staged).map_err(|err| {
                     RusticError::with_source(
                         ErrorKind::InputOutput,
@@ -346,8 +361,8 @@ impl VFSFile {
         if !matches!(&*self.file.read().unwrap(), VFSOpenFile::WriteFile(_)) {
             return Ok(());
         }
-        let live = staging_area.staged_path(&self.path)?;
-        let frozen = frozen_directory.join(&self.path);
+        let live = staging_area.staged_path(self.path())?;
+        let frozen = frozen_directory.join(self.path());
         if let Some(parent) = frozen.parent() {
             fs::create_dir_all(parent).map_err(|err| {
                 RusticError::with_source(
@@ -414,8 +429,8 @@ impl VFSFile {
         if !matches!(&*file, VFSOpenFile::Frozen(_) | VFSOpenFile::FrozenClosed) {
             return Ok(());
         }
-        let live = staging_area.staged_path(&self.path)?;
-        let frozen = frozen_directory.join(&self.path);
+        let live = staging_area.staged_path(self.path())?;
+        let frozen = frozen_directory.join(self.path());
         if live.exists() {
             // A write arrived during the upload; keep the live staged file.
             let handle = File::options()

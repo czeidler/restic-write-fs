@@ -1,6 +1,6 @@
 use std::fs;
 
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
@@ -18,6 +18,7 @@ use strum::EnumString;
 
 use crate::cache::Cache;
 use crate::vfs_file::{CachedOpenFile, VFSFile};
+use crate::weak_arc_map::WeakArcMap;
 use crate::{SparseStage, merge_branches};
 
 /// [`VfsErrorKind`] describes the errors that can be returned from the Virtual File System
@@ -322,6 +323,10 @@ pub struct Vfs {
     /// Staging area for modified files. Not yet used by the read-only paths.
     staging_area: SparseStage,
     open_files: RwLock<BTreeMap<u64, VFSFile>>,
+    /// For all open files stores a Arc<RwLock<PathBuf>> path object which is shared between all open files.
+    /// This is needed for renaming a file (path is needed when freezing a file to keep track where the file should be
+    /// stored)
+    paths: RwLock<WeakArcMap<RwLock<PathBuf>>>,
 
     /// Serialize operations like snapshot and sync
     ops_lock: Mutex<()>,
@@ -392,6 +397,7 @@ impl Vfs {
             cache,
             staging_area,
             open_files,
+            paths: RwLock::new(WeakArcMap::new()),
             ops_lock: Mutex::new(()),
         })
     }
@@ -595,6 +601,10 @@ impl Vfs {
         // Also freeze staged files which are not open by any handle, so they
         // can be edited while the upload is running.
         let closed_files = self.freeze_closed_files(&frozen_directory)?;
+
+        // Freeze the deletion markers, so deletions arriving during the upload
+        // are applied by the next snapshot instead of this one.
+        self.staging_area.freeze_deleted()?;
 
         let existing_snapshot = self.snapshot.read().unwrap().clone();
         let snapshot = self.staging_area.commit(
@@ -810,13 +820,15 @@ impl Vfs {
                     return Ok(None);
                 }
                 let handle = self.staging_area.open_file(&relative)?;
-                VFSFile::from_staged_file(relative, handle)
+                VFSFile::from_staged_file(relative.clone(), handle)
+                    .with_path(self.shared_path(&relative))
             } else {
                 let node = self.node_from_path(path)?;
                 if !node.is_file() {
                     return Ok(None);
                 }
-                VFSFile::new(&self.repo(), relative, &node)?
+                VFSFile::new(&self.repo(), relative.clone(), &node)?
+                    .with_path(self.shared_path(&relative))
             }
         } else {
             let node = self.node_from_path(path)?;
@@ -851,7 +863,10 @@ impl Vfs {
             }
         }
         let handle = self.staging_area.create_file(&relative)?;
-        Ok(self.insert_open_file(VFSFile::from_staged_file(relative, handle)))
+        Ok(self.insert_open_file(
+            VFSFile::from_staged_file(relative.clone(), handle)
+                .with_path(self.shared_path(&relative)),
+        ))
     }
 
     /// Remove a file or directory from the snapshot.
@@ -1036,6 +1051,181 @@ impl Vfs {
 
     pub fn release(&self, fh: u64) {
         _ = self.open_files.write().unwrap().remove(&fh);
+        self.paths.write().unwrap().cleanup();
+    }
+
+    /// Renames a file, symlink or directory within `/current`.
+    ///
+    /// The source is copied into the staging area at `new_path` and the old
+    /// path is marked as deleted. Open handles of the renamed file keep working
+    /// and follow the new path.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The existing path to rename
+    /// * `new_path` - The new path
+    ///
+    /// # Errors
+    ///
+    /// * If either path is not within `/current` or invalid.
+    /// * If `path` does not exist or `new_path` is a non-empty directory.
+    /// * If the source could not be copied into the staging area.
+    pub fn rename(&self, path: &Path, new_path: &Path) -> RusticResult<()> {
+        let relative = self.writable_relative(path)?;
+        let new_relative = self.writable_relative(new_path)?;
+        if relative.as_os_str().is_empty() || new_relative.as_os_str().is_empty() {
+            return Err(RusticError::new(
+                ErrorKind::InvalidInput,
+                "Cannot rename the root directory.",
+            )
+            .attach_context("path", path.display().to_string()));
+        }
+        if relative == new_relative {
+            return Ok(());
+        }
+        if new_relative.starts_with(&relative) {
+            return Err(RusticError::new(
+                ErrorKind::InvalidInput,
+                "Cannot move a directory into itself.",
+            )
+            .attach_context("path", new_path.display().to_string()));
+        }
+        let (_, node_type) = self.getattr(path)?;
+
+        // Replace an existing destination.
+        if let Ok((_, dest_type)) = self.getattr(new_path) {
+            if matches!(dest_type, NodeType::Dir) {
+                if !matches!(node_type, NodeType::Dir) {
+                    return Err(RusticError::new(
+                        ErrorKind::InvalidInput,
+                        "Cannot overwrite directory `{new_path}` with a non-directory.",
+                    )
+                    .attach_context("path", new_path.display().to_string()));
+                }
+                if !self.dir_entries_from_path(new_path)?.is_empty() {
+                    return Err(RusticError::new(
+                        ErrorKind::InvalidInput,
+                        "Cannot overwrite non-empty directory `{new_path}`.",
+                    )
+                    .attach_context("path", new_path.display().to_string()));
+                }
+            } else if matches!(node_type, NodeType::Dir) {
+                return Err(RusticError::new(
+                    ErrorKind::InvalidInput,
+                    "Cannot overwrite non-directory `{new_path}` with a directory.",
+                )
+                .attach_context("path", new_path.display().to_string()));
+            }
+            if self.node_from_path(new_path).is_err() {
+                self.staging_area.discard(&new_relative)?;
+            } else {
+                self.staging_area.remove(&new_relative)?;
+            }
+        }
+
+        let staged = self.staged_path(path)?.is_some();
+        if staged {
+            // Move the staged entry in place, so open handles stay valid.
+            self.staging_area.rename(&relative, &new_relative)?;
+        } else {
+            self.copy_to_staging(&relative, &new_relative)?;
+        }
+        if self.node_from_path(path).is_err() {
+            self.staging_area.discard(&relative)?;
+        } else {
+            self.staging_area.remove(&relative)?;
+        }
+
+        self.update_open_paths(&relative, &new_relative)?;
+        Ok(())
+    }
+
+    /// Copies a staged or repository entry to `new_relative` in the staging
+    /// area.
+    fn copy_to_staging(&self, relative: &Path, new_relative: &Path) -> RusticResult<()> {
+        let source = self.staged_path(&Path::new("/current").join(relative))?;
+        let Some(source) = source else {
+            return self.stage_path_to(relative, new_relative);
+        };
+        let metadata = fs::symlink_metadata(&source).map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to read metadata of staged path `{source}`.",
+                err,
+            )
+            .attach_context("path", source.display().to_string())
+        })?;
+        if metadata.is_dir() {
+            self.staging_area.add_directory(new_relative)?;
+            for entry in fs::read_dir(&source).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to read staged directory `{source}`.",
+                    err,
+                )
+                .attach_context("path", source.display().to_string())
+            })? {
+                let entry = entry.map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to read entry of staged directory `{source}`.",
+                        err,
+                    )
+                    .attach_context("path", source.display().to_string())
+                })?;
+                let name = entry.file_name();
+                self.copy_to_staging(&relative.join(&name), &new_relative.join(&name))?;
+            }
+        } else if metadata.is_symlink() {
+            let target = fs::read_link(&source).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to read link target of staged path `{source}`.",
+                    err,
+                )
+                .attach_context("path", source.display().to_string())
+            })?;
+            self.staging_area.symlink(new_relative, &target)?;
+        } else {
+            self.staging_area.add(new_relative, &source)?;
+        }
+        for name in staged_xattr_names(&source)? {
+            if let Some(value) = staged_xattr_value(&source, OsStr::new(&name))? {
+                self.staging_area
+                    .setxattr(new_relative, OsStr::new(&name), &value)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Updates the paths of all open handles below `old_relative` to
+    /// `new_relative`.
+    fn update_open_paths(&self, old_relative: &Path, new_relative: &Path) -> RusticResult<()> {
+        let old_key = old_relative.to_string_lossy().into_owned();
+        let new_key = new_relative.to_string_lossy().into_owned();
+        let moved = self.paths.write().unwrap().take_prefix(&old_key);
+        for (key, shared) in moved {
+            let suffix = key.strip_prefix(&old_key).unwrap_or_default().to_string();
+            let new_path = PathBuf::from(format!("{new_key}{suffix}"));
+            *shared.write().unwrap() = new_path.clone();
+            self.paths
+                .write()
+                .unwrap()
+                .insert(new_path.to_string_lossy().into_owned(), &shared);
+        }
+        Ok(())
+    }
+
+    /// Returns the shared path object for `relative`, creating it if needed.
+    ///
+    /// All open handles of the same file share one path object, so a rename
+    /// updates the path of every open handle atomically.
+    fn shared_path(&self, relative: &Path) -> Arc<RwLock<PathBuf>> {
+        let key = relative.to_string_lossy().into_owned();
+        self.paths
+            .write()
+            .unwrap()
+            .get_or_insert_with(key, || Arc::new(RwLock::new(relative.to_path_buf())))
     }
 
     /// Registers an open file and returns its handle.
@@ -1295,25 +1485,39 @@ impl Vfs {
     /// Copies the repository contents of `path` into the staging area.
     fn stage_path(&self, path: &Path) -> RusticResult<()> {
         let relative = self.writable_relative(path)?;
-        let node = self.node_from_path(path)?;
+        self.stage_path_to(&relative, &relative)
+    }
+
+    /// Copies the repository contents of `relative` into the staging area at
+    /// `target`.
+    fn stage_path_to(&self, relative: &Path, target: &Path) -> RusticResult<()> {
+        let node = self.node_from_path(&Path::new("/current").join(relative))?;
         if node.is_dir() {
-            self.staging_area.add_directory(&relative)?;
+            self.staging_area.add_directory(target)?;
+            let tree_id = node.subtree.ok_or_else(|| {
+                RusticError::new(ErrorKind::Internal, "Directory node without subtree.")
+            })?;
+            let tree = self.repo().get_tree(&tree_id)?;
+            for child in tree.nodes {
+                let name = child.name().into_owned();
+                self.stage_path_to(&relative.join(&name), &target.join(&name))?;
+            }
         } else if node.is_symlink() {
-            let target = node.node_type.to_link();
-            self.staging_area.symlink(&relative, target)?;
+            let link = node.node_type.to_link();
+            self.staging_area.symlink(target, link)?;
         } else {
             let open_file = CachedOpenFile::from_node(&self.repo(), &node)?;
             VFSFile::stage_file(
                 &self.repo(),
                 &self.cache,
                 &self.staging_area,
-                &relative,
+                target,
                 &open_file,
             )?;
         }
         for attr in &node.meta.extended_attributes {
             self.staging_area.setxattr(
-                &relative,
+                target,
                 OsStr::new(&attr.name),
                 attr.value.as_deref().unwrap_or_default(),
             )?;
@@ -1565,11 +1769,16 @@ impl Vfs {
         }
 
         if let Some(relative) = &relative {
-            let deleted_dir = self.staging_area.deleted_directory().join(relative);
-            if let Ok(read_dir) = fs::read_dir(&deleted_dir) {
-                for entry in read_dir.flatten() {
-                    if entry.path().is_file() {
-                        entries.remove(&entry.file_name());
+            for deleted_directory in [
+                self.staging_area.deleted_directory(),
+                self.staging_area.frozen_deleted_directory(),
+            ] {
+                let deleted_dir = deleted_directory.join(relative);
+                if let Ok(read_dir) = fs::read_dir(&deleted_dir) {
+                    for entry in read_dir.flatten() {
+                        if entry.path().is_file() {
+                            entries.remove(&entry.file_name());
+                        }
                     }
                 }
             }

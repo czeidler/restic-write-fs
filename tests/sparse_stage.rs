@@ -214,6 +214,7 @@ fn commit_clears_staged_entries() -> RusticResult<()> {
     stage.add("added.txt", &added)?;
     stage.add_directory("emptyDir")?;
     stage.remove("file.txt")?;
+    stage.freeze_deleted()?;
 
     let cache = Cache::new(staging.path().join("cache"))?;
     let frozen = staging.path().join("frozen");
@@ -235,7 +236,45 @@ fn commit_clears_staged_entries() -> RusticResult<()> {
 
     assert!(!stage.files_directory().join("added.txt").exists());
     assert!(!stage.files_directory().join("emptyDir").exists());
-    assert!(!stage.deleted_directory().join("file.txt").exists());
+    assert!(!stage.frozen_deleted_directory().join("file.txt").exists());
+    Ok(())
+}
+
+#[test]
+fn commit_keeps_deletions_made_during_upload() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.write("other.txt", "other");
+    let base = test.snapshot()?;
+
+    let staging = tempfile::tempdir().unwrap();
+    let stage = SparseStage::new(staging.path(), "main")?;
+
+    // A deletion which is part of the snapshot being committed.
+    stage.remove("file.txt")?;
+    stage.freeze_deleted()?;
+
+    // A deletion arriving while the upload is running.
+    stage.remove("other.txt")?;
+
+    let cache = Cache::new(staging.path().join("cache"))?;
+    let frozen = staging.path().join("frozen");
+    let committed = stage
+        .commit(
+            &test.repo,
+            &stage.files_directory(),
+            &frozen,
+            &cache,
+            &base,
+            true,
+        )?
+        .unwrap();
+    test.refresh()?;
+
+    assert!(test.node(&committed, "file.txt").is_none());
+    assert!(test.node(&committed, "other.txt").is_some());
+    assert!(stage.is_deleted(Path::new("other.txt")));
+    assert!(!stage.is_deleted(Path::new("file.txt")));
     Ok(())
 }
 

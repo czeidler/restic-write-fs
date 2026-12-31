@@ -44,6 +44,12 @@ impl SparseStage {
     /// The subdirectory holding deleted files and directories.
     const DELETED: &'static str = "deleted";
 
+    /// The subdirectory holding frozen files.
+    const FROZEN: &'static str = "frozen";
+
+    /// The subdirectory holding frozen deletion markers.
+    const FROZEN_DELETED: &'static str = "frozen_deleted";
+
     /// Creates a new staging area based on the latest snapshot in `repo`.
     ///
     /// The base snapshot is the latest snapshot tagged with `device:{id}`.
@@ -147,7 +153,7 @@ impl SparseStage {
                 .attach_context("path", parent.display().to_string())
             })?;
         }
-        File::options()
+        let file = File::options()
             .read(true)
             .write(true)
             .create(true)
@@ -160,7 +166,9 @@ impl SparseStage {
                     err,
                 )
                 .attach_context("path", destination.display().to_string())
-            })
+            })?;
+        self.unmark_deleted(&path)?;
+        Ok(file)
     }
 
     /// Creates a new empty file in the stage and returns its handle.
@@ -445,6 +453,7 @@ impl SparseStage {
     /// * If the staged entry could not be removed.
     pub fn discard(&self, path: impl AsRef<Path>) -> RusticResult<()> {
         let path = relative_path(path.as_ref())?;
+        self.discard_frozen(&path)?;
         let staged = self.files_directory().join(&path);
         match fs::symlink_metadata(&staged) {
             Ok(metadata) if metadata.is_dir() => {
@@ -476,6 +485,142 @@ impl SparseStage {
                 )
                 .attach_context("path", staged.display().to_string()));
             }
+        }
+        Ok(())
+    }
+
+    /// Discards a frozen file or directory without marking it as deleted.
+    fn discard_frozen(&self, path: &Path) -> RusticResult<()> {
+        let frozen = self.frozen_directory().join(path);
+        match fs::symlink_metadata(&frozen) {
+            Ok(metadata) if metadata.is_dir() => {
+                fs::remove_dir_all(&frozen).map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to discard frozen directory `{frozen}`.",
+                        err,
+                    )
+                    .attach_context("path", frozen.display().to_string())
+                })?;
+            }
+            Ok(_) => {
+                fs::remove_file(&frozen).map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to discard frozen file `{frozen}`.",
+                        err,
+                    )
+                    .attach_context("path", frozen.display().to_string())
+                })?;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to read metadata of frozen path `{frozen}`.",
+                    err,
+                )
+                .attach_context("path", frozen.display().to_string()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves a staged file, symlink or directory from `path` to `new_path`.
+    ///
+    /// The staged entry is renamed in place, so open file handles of `path`
+    /// stay valid. Missing parent directories of `new_path` are created.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The existing staged path
+    /// * `new_path` - The new path
+    ///
+    /// # Errors
+    ///
+    /// * If either path is not a valid relative snapshot path.
+    /// * If `path` is not staged.
+    /// * If the staged entry could not be moved.
+    pub fn rename(&self, path: impl AsRef<Path>, new_path: impl AsRef<Path>) -> RusticResult<()> {
+        let path = relative_path(path.as_ref())?;
+        let new_path = relative_path(new_path.as_ref())?;
+        let source = self.files_directory().join(&path);
+        if fs::symlink_metadata(&source).is_err() {
+            return Err(RusticError::new(
+                ErrorKind::InvalidInput,
+                "Cannot rename unstaged path `{path}`.",
+            )
+            .attach_context("path", path.display().to_string()));
+        }
+        let destination = self.files_directory().join(&new_path);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to create staging directory `{parent}`.",
+                    err,
+                )
+                .attach_context("path", parent.display().to_string())
+            })?;
+        }
+        fs::rename(&source, &destination).map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to move staged path `{source}` to `{destination}`.",
+                err,
+            )
+            .attach_context("source", source.display().to_string())
+            .attach_context("destination", destination.display().to_string())
+        })?;
+        remove_empty_parents(&source, &self.files_directory());
+        self.unmark_deleted(&new_path)
+    }
+
+    /// The directory holding frozen deletion markers.
+    #[must_use]
+    pub fn frozen_deleted_directory(&self) -> PathBuf {
+        self.staging_directory.join(Self::FROZEN_DELETED)
+    }
+
+    /// The directory holding frozen files.
+    #[must_use]
+    pub fn frozen_directory(&self) -> PathBuf {
+        self.staging_directory.join(Self::FROZEN)
+    }
+
+    /// Moves all deletion markers into the frozen deleted directory.
+    ///
+    /// Deletions which arrive while a snapshot is being committed are written
+    /// to the live deleted directory and are picked up by the next snapshot.
+    ///
+    /// # Errors
+    ///
+    /// * If a deletion marker could not be moved.
+    pub fn freeze_deleted(&self) -> RusticResult<()> {
+        let frozen = self.frozen_deleted_directory();
+        for path in self.deleted_paths()? {
+            let live = self.deleted_directory().join(&path);
+            let target = frozen.join(&path);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to create frozen deleted directory `{parent}`.",
+                        err,
+                    )
+                    .attach_context("path", parent.display().to_string())
+                })?;
+            }
+            fs::rename(&live, &target).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to move deletion marker `{live}` to `{target}`.",
+                    err,
+                )
+                .attach_context("live", live.display().to_string())
+                .attach_context("frozen", target.display().to_string())
+            })?;
+            remove_empty_parents(&live, &self.deleted_directory());
         }
         Ok(())
     }
@@ -519,14 +664,17 @@ impl SparseStage {
         let mut summary = SnapshotSummary::default();
         let mut editor = TreeEditor::new(repo, parent.tree)?;
 
-        let deleted_paths = self.deleted_paths()?;
+        let deleted_paths = collect_paths(&self.frozen_deleted_directory())?;
         for path in &deleted_paths {
             editor.delete(path.clone())?;
         }
 
         let mut paths = collect_paths(files_directory)?;
         paths.extend(collect_paths(frozen_directory)?);
-        for path in &paths {
+        // Insert parent directories before their children.
+        let mut ordered: Vec<&PathBuf> = paths.iter().collect();
+        ordered.sort_by_key(|path| path.components().count());
+        for path in ordered {
             let mut local = files_directory.join(path);
             let frozen = frozen_directory.join(path);
             if fs::symlink_metadata(&frozen).is_ok() {
@@ -684,7 +832,7 @@ impl SparseStage {
         }
 
         for path in deleted_paths {
-            let marker = self.deleted_directory().join(path);
+            let marker = self.frozen_deleted_directory().join(path);
             match fs::remove_file(&marker) {
                 Ok(()) => {}
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -697,7 +845,7 @@ impl SparseStage {
                     .attach_context("path", marker.display().to_string()));
                 }
             }
-            remove_empty_parents(&marker, &self.deleted_directory());
+            remove_empty_parents(&marker, &self.frozen_deleted_directory());
         }
         Ok(())
     }
@@ -773,21 +921,25 @@ impl SparseStage {
         let Ok(path) = relative_path(path) else {
             return false;
         };
-        self.deleted_directory().join(path).is_file()
+        self.deleted_directory().join(&path).is_file()
+            || self.frozen_deleted_directory().join(&path).is_file()
     }
 
     /// Removes the deletion marker for `path`, if any.
     fn unmark_deleted(&self, path: &Path) -> RusticResult<()> {
-        let marker = self.deleted_directory().join(path);
-        if marker.exists() {
-            fs::remove_file(&marker).map_err(|err| {
-                RusticError::with_source(
-                    ErrorKind::InputOutput,
-                    "Failed to remove deletion marker `{marker}`.",
-                    err,
-                )
-                .attach_context("path", marker.display().to_string())
-            })?;
+        for directory in [self.deleted_directory(), self.frozen_deleted_directory()] {
+            let marker = directory.join(path);
+            if marker.exists() {
+                fs::remove_file(&marker).map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to remove deletion marker `{marker}`.",
+                        err,
+                    )
+                    .attach_context("path", marker.display().to_string())
+                })?;
+                remove_empty_parents(&marker, &directory);
+            }
         }
         Ok(())
     }
@@ -932,6 +1084,9 @@ fn collect_paths(directory: &Path) -> RusticResult<BTreeSet<PathBuf>> {
                 .map(|metadata| metadata.is_dir())
                 .unwrap_or(false);
             if is_dir {
+                if let Ok(relative) = path.strip_prefix(directory) {
+                    paths.insert(relative.to_path_buf());
+                }
                 stack.push(path);
             } else if let Ok(relative) = path.strip_prefix(directory) {
                 paths.insert(relative.to_path_buf());

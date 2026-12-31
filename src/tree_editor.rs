@@ -56,9 +56,28 @@ impl<'a, S: Open + IndexedTree> TreeEditor<'a, S> {
             .iter_mut()
             .find(|entry| entry.node().name == file_name)
         {
-            Some(existing) => *existing = EditTreeNode::Node(node),
+            Some(existing) => {
+                // Keep the children of an existing directory when replacing it.
+                if let EditTreeNode::MutatedTree(mutated) = existing {
+                    let mut node = node;
+                    node.subtree = mutated.node.subtree;
+                    *existing = EditTreeNode::MutatedTree(MutatedTree {
+                        node,
+                        nodes: std::mem::take(&mut mutated.nodes),
+                    });
+                } else {
+                    *existing = EditTreeNode::Node(node);
+                }
+            }
             None => {
-                parent_tree.push(EditTreeNode::Node(node));
+                if node.is_dir() && node.subtree.is_none() {
+                    parent_tree.push(EditTreeNode::MutatedTree(MutatedTree {
+                        node,
+                        nodes: vec![],
+                    }));
+                } else {
+                    parent_tree.push(EditTreeNode::Node(node));
+                }
             }
         }
         Ok(())

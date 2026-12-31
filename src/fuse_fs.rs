@@ -424,12 +424,10 @@ impl FilesystemMT for FuseFS {
     ) -> ResultEmpty {
         let path = parent.join(name);
         let new_path = newparent.join(newname);
-        log::error!(
-            "rename is not implemented yet (`{}` -> `{}`)",
-            path.display(),
-            new_path.display()
-        );
-        Err(libc::ENOSYS)
+        self.vfs
+            .rename(&path, &new_path)
+            .map_err(|err| log_err("rename", &path, err, libc::EINVAL))?;
+        Ok(())
     }
 
     fn link(
