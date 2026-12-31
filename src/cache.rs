@@ -19,6 +19,8 @@ pub struct Cache {
     dir: PathBuf,
     /// Maximum total size of the cached blobs in bytes.
     max_size: u64,
+    /// Directory holding the per-directory cache configuration.
+    config_dir: PathBuf,
 }
 
 impl Cache {
@@ -27,6 +29,15 @@ impl Cache {
 
     /// The subdirectory holding links to the blobs, named by their path.
     const PATHS: &'static str = "paths";
+
+    /// The subdirectory of the writefs directory holding the cache configuration.
+    const CONFIG: &'static str = "cache-config";
+
+    /// Name of the marker file marking a directory as sticky.
+    pub const STICKY_TRUE: &'static str = "sticky:true";
+
+    /// Name of the virtual marker file shown for directories which are not sticky.
+    pub const STICKY_FALSE: &'static str = "sticky:false";
 
     /// Default maximum total size of the cached blobs (100 MiB).
     pub const DEFAULT_MAX_SIZE: u64 = 100 * 1024 * 1024;
@@ -48,8 +59,18 @@ impl Cache {
     /// * If the cache directories could not be created.
     pub fn with_max_size(dir: impl Into<PathBuf>, max_size: u64) -> RusticResult<Self> {
         let dir = dir.into();
-        for subdirectory in [Self::BLOBS, Self::PATHS] {
-            let path = dir.join(subdirectory);
+        let config_dir = dir
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map_or_else(
+                || dir.join(Self::CONFIG),
+                |parent| parent.join(Self::CONFIG),
+            );
+        for path in [
+            dir.join(Self::BLOBS),
+            dir.join(Self::PATHS),
+            config_dir.clone(),
+        ] {
             fs::create_dir_all(&path).map_err(|err| {
                 RusticError::with_source(
                     ErrorKind::InputOutput,
@@ -59,7 +80,90 @@ impl Cache {
                 .attach_context("path", path.display().to_string())
             })?;
         }
-        Ok(Self { dir, max_size })
+        Ok(Self {
+            dir,
+            max_size,
+            config_dir,
+        })
+    }
+
+    /// The directory holding the cache configuration.
+    #[must_use]
+    pub fn config_directory(&self) -> &Path {
+        &self.config_dir
+    }
+
+    /// Whether the directory `relative` is configured as sticky.
+    #[must_use]
+    pub fn is_sticky_dir(&self, relative: &Path) -> bool {
+        self.config_dir
+            .join(relative)
+            .join(Self::STICKY_TRUE)
+            .is_file()
+    }
+
+    /// Returns the hashes of all blobs belonging to sticky directories.
+    ///
+    /// A sticky directory protects all files in it and its subdirectories from
+    /// being evicted by [`Cache::cleanup`], and their blobs do not count
+    /// towards [`Cache::max_size`].
+    ///
+    /// # Errors
+    ///
+    /// * If the tree could not be read.
+    pub fn sticky_blobs<S: IndexedFull>(
+        &self,
+        repo: &Repository<S>,
+        tree: &Tree,
+    ) -> RusticResult<BTreeSet<String>> {
+        let mut blobs = BTreeSet::new();
+        self.collect_sticky_blobs(repo, tree, Path::new(""), &mut blobs)?;
+        Ok(blobs)
+    }
+
+    fn collect_sticky_blobs<S: IndexedFull>(
+        &self,
+        repo: &Repository<S>,
+        tree: &Tree,
+        prefix: &Path,
+        blobs: &mut BTreeSet<String>,
+    ) -> RusticResult<()> {
+        if self.is_sticky_dir(prefix) {
+            self.collect_all_blobs(repo, tree, blobs)?;
+            return Ok(());
+        }
+        for node in &tree.nodes {
+            if node.is_dir()
+                && let Some(subtree) = node.subtree
+            {
+                let subtree = repo.get_tree(&subtree)?;
+                self.collect_sticky_blobs(repo, &subtree, &prefix.join(node.name()), blobs)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_all_blobs<S: IndexedFull>(
+        &self,
+        repo: &Repository<S>,
+        tree: &Tree,
+        blobs: &mut BTreeSet<String>,
+    ) -> RusticResult<()> {
+        for node in &tree.nodes {
+            if node.is_dir() {
+                if let Some(subtree) = node.subtree {
+                    let subtree = repo.get_tree(&subtree)?;
+                    self.collect_all_blobs(repo, &subtree, blobs)?;
+                }
+            } else if node.is_file()
+                && let Some(content) = &node.content
+            {
+                for id in content {
+                    blobs.insert(id.to_hex().as_str().to_string());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The maximum total size of the cached blobs in bytes.
@@ -163,11 +267,11 @@ impl Cache {
                     let subtree = repo.get_tree(&subtree)?;
                     self.collect_tree_blobs(repo, &subtree, used)?;
                 }
-            } else if node.is_file() {
-                if let Some(content) = &node.content {
-                    for id in content {
-                        used.insert(id.to_hex().as_str().to_string());
-                    }
+            } else if node.is_file()
+                && let Some(content) = &node.content
+            {
+                for id in content {
+                    used.insert(id.to_hex().as_str().to_string());
                 }
             }
         }
@@ -181,11 +285,18 @@ impl Cache {
     /// blobs which have not been accessed for the longest time are removed
     /// first.
     ///
+    /// Blobs whose hashes are contained in `sticky` are neither evicted nor
+    /// counted towards [`Cache::max_size`].
+    ///
+    /// # Arguments
+    ///
+    /// * `sticky` - Hashes of blobs belonging to sticky directories
+    ///
     /// # Errors
     ///
     /// * If the cache directory could not be read.
     /// * If a cached blob could not be removed.
-    pub fn cleanup(&self) -> RusticResult<()> {
+    pub fn cleanup(&self, sticky: &BTreeSet<String>) -> RusticResult<()> {
         let mut blobs = Vec::new();
         let mut total_size = 0u64;
         let blobs_dir = self.blobs_directory();
@@ -239,9 +350,14 @@ impl Cache {
                 if !metadata.is_file() {
                     continue;
                 }
-                total_size += metadata.len();
+                let hash = file.file_name().to_string_lossy().to_string();
+                let is_sticky = sticky.contains(&hash);
+                let size = metadata.len();
+                if !is_sticky {
+                    total_size += size;
+                }
                 let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                blobs.push((modified, path, metadata.len()));
+                blobs.push((modified, path, size, is_sticky));
             }
         }
 
@@ -249,11 +365,14 @@ impl Cache {
             return Ok(());
         }
 
-        // Evict the least recently used blobs first.
-        blobs.sort_by_key(|(modified, _, _)| *modified);
-        for (_, path, size) in blobs {
+        // Evict the least recently used non-sticky blobs first.
+        blobs.sort_by_key(|(modified, _, _, _)| *modified);
+        for (_, path, size, is_sticky) in blobs {
             if total_size <= self.max_size {
                 break;
+            }
+            if is_sticky {
+                continue;
             }
             fs::remove_file(&path).map_err(|err| {
                 RusticError::with_source(

@@ -482,7 +482,7 @@ fn cache_cleanup_evicts_least_recently_used_blobs() -> RusticResult<()> {
     // Reading blob 0 marks it as recently used.
     assert!(cache.read_blob(&ids[0])?.is_some());
 
-    cache.cleanup()?;
+    cache.cleanup(&std::collections::BTreeSet::new())?;
 
     // Total size is 12 bytes, max is 10: the least recently used blob (1) is evicted.
     assert!(cache.read_blob(&ids[0])?.is_some());
