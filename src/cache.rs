@@ -2,6 +2,7 @@ use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 use bytes::Bytes;
@@ -16,6 +17,8 @@ use rustic_core::{
 #[derive(Debug)]
 pub struct Cache {
     dir: PathBuf,
+    /// Maximum total size of the cached blobs in bytes.
+    max_size: u64,
 }
 
 impl Cache {
@@ -25,12 +28,25 @@ impl Cache {
     /// The subdirectory holding links to the blobs, named by their path.
     const PATHS: &'static str = "paths";
 
+    /// Default maximum total size of the cached blobs (100 MiB).
+    pub const DEFAULT_MAX_SIZE: u64 = 100 * 1024 * 1024;
+
     /// Creates a new cache in `dir`, creating the directory structure if needed.
     ///
     /// # Errors
     ///
     /// * If the cache directories could not be created.
     pub fn new(dir: impl Into<PathBuf>) -> RusticResult<Self> {
+        Self::with_max_size(dir, Self::DEFAULT_MAX_SIZE)
+    }
+
+    /// Creates a new cache in `dir` with the given maximum total size of the
+    /// cached blobs in bytes.
+    ///
+    /// # Errors
+    ///
+    /// * If the cache directories could not be created.
+    pub fn with_max_size(dir: impl Into<PathBuf>, max_size: u64) -> RusticResult<Self> {
         let dir = dir.into();
         for subdirectory in [Self::BLOBS, Self::PATHS] {
             let path = dir.join(subdirectory);
@@ -43,7 +59,13 @@ impl Cache {
                 .attach_context("path", path.display().to_string())
             })?;
         }
-        Ok(Self { dir })
+        Ok(Self { dir, max_size })
+    }
+
+    /// The maximum total size of the cached blobs in bytes.
+    #[must_use]
+    pub fn max_size(&self) -> u64 {
+        self.max_size
     }
 
     /// The directory holding the blobs.
@@ -84,7 +106,124 @@ impl Cache {
             )
             .attach_context("path", blob.display().to_string())
         })?;
+        self.touch_blob(&blob);
         Ok(Some(data.into()))
+    }
+
+    /// Updates the modification time of `blob` to mark it as recently used.
+    ///
+    /// The modification time is used by [`Cache::cleanup`] to evict the least
+    /// recently used blobs first. Failing to update the time is not fatal, so
+    /// errors are only logged.
+    fn touch_blob(&self, blob: &Path) {
+        let result = fs::File::options()
+            .write(true)
+            .open(blob)
+            .and_then(|file| file.set_modified(SystemTime::now()));
+        if let Err(err) = result {
+            log::warn!(
+                "Failed to update access time of cached blob `{}`: {err}",
+                blob.display()
+            );
+        }
+    }
+
+    /// Deletes the least recently used blobs until the cache is at most
+    /// [`Cache::max_size`] bytes.
+    ///
+    /// The modification time of a blob is updated whenever it is read, so the
+    /// blobs which have not been accessed for the longest time are removed
+    /// first.
+    ///
+    /// # Errors
+    ///
+    /// * If the cache directory could not be read.
+    /// * If a cached blob could not be removed.
+    pub fn cleanup(&self) -> RusticResult<()> {
+        let mut blobs = Vec::new();
+        let mut total_size = 0u64;
+        let blobs_dir = self.blobs_directory();
+        let entries = fs::read_dir(&blobs_dir).map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to read cache blobs directory `{blobs_dir}`.",
+                err,
+            )
+            .attach_context("path", blobs_dir.display().to_string())
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to read entry of cache blobs directory `{blobs_dir}`.",
+                    err,
+                )
+                .attach_context("path", blobs_dir.display().to_string())
+            })?;
+            let prefix = entry.path();
+            if !prefix.is_dir() {
+                continue;
+            }
+            let files = fs::read_dir(&prefix).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to read cache blob directory `{prefix}`.",
+                    err,
+                )
+                .attach_context("path", prefix.display().to_string())
+            })?;
+            for file in files {
+                let file = file.map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to read entry of cache blob directory `{prefix}`.",
+                        err,
+                    )
+                    .attach_context("path", prefix.display().to_string())
+                })?;
+                let path = file.path();
+                let metadata = fs::metadata(&path).map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to read metadata of cached blob `{path}`.",
+                        err,
+                    )
+                    .attach_context("path", path.display().to_string())
+                })?;
+                if !metadata.is_file() {
+                    continue;
+                }
+                total_size += metadata.len();
+                let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                blobs.push((modified, path, metadata.len()));
+            }
+        }
+
+        if total_size <= self.max_size {
+            return Ok(());
+        }
+
+        // Evict the least recently used blobs first.
+        blobs.sort_by_key(|(modified, _, _)| *modified);
+        for (_, path, size) in blobs {
+            if total_size <= self.max_size {
+                break;
+            }
+            fs::remove_file(&path).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to remove cached blob `{path}`.",
+                    err,
+                )
+                .attach_context("path", path.display().to_string())
+            })?;
+            total_size = total_size.saturating_sub(size);
+            if let Some(parent) = path.parent() {
+                // Remove the now empty prefix directory.
+                _ = fs::remove_dir(parent);
+            }
+        }
+        Ok(())
     }
 
     /// Writes the blob with the given id into the cache.

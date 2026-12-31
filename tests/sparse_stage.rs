@@ -451,3 +451,42 @@ fn unfreeze_splits_frozen_file_into_own_cache() -> RusticResult<()> {
     assert_eq!(&data[..], content.as_bytes());
     Ok(())
 }
+
+#[test]
+fn cache_cleanup_evicts_least_recently_used_blobs() -> RusticResult<()> {
+    use restic_shared_fs::cache::Cache;
+    use std::time::{Duration, SystemTime};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::with_max_size(dir.path().join("cache"), 10)?;
+
+    let ids: Vec<rustic_core::DataId> = (0..3)
+        .map(|i| format!("{i:064x}").parse().expect("valid data id"))
+        .collect();
+    for (i, id) in ids.iter().enumerate() {
+        cache.write_blob(id, &[i as u8; 4])?;
+    }
+
+    // Make the access order explicit: blob 0 is oldest, blob 2 newest.
+    let now = SystemTime::now();
+    for (i, id) in ids.iter().enumerate() {
+        let blob = cache
+            .blobs_directory()
+            .join(id.to_hex().as_str()[..2].to_string())
+            .join(id.to_hex().as_str());
+        let file = fs::File::options().write(true).open(&blob).unwrap();
+        file.set_modified(now - Duration::from_secs(100 - i as u64 * 10))
+            .unwrap();
+    }
+
+    // Reading blob 0 marks it as recently used.
+    assert!(cache.read_blob(&ids[0])?.is_some());
+
+    cache.cleanup()?;
+
+    // Total size is 12 bytes, max is 10: the least recently used blob (1) is evicted.
+    assert!(cache.read_blob(&ids[0])?.is_some());
+    assert!(cache.read_blob(&ids[1])?.is_none());
+    assert!(cache.read_blob(&ids[2])?.is_some());
+    Ok(())
+}

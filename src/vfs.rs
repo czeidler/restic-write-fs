@@ -382,6 +382,7 @@ impl Vfs {
 
         let base_dir = base_dir.into();
         let cache = Cache::new(base_dir.join("cache"))?;
+        cache.cleanup()?;
         let device_id = Self::load_or_create_id(&base_dir)?;
         let staging_area = SparseStage::new(base_dir.join("staging"), &device_id)?;
         let open_files = RwLock::new(BTreeMap::new());
