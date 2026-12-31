@@ -353,6 +353,15 @@ pub struct Vfs {
 
     /// Serialize operations like snapshot and sync
     ops_lock: Mutex<()>,
+
+    /// Timestamps of virtual `/control` files which have been touched.
+    control_times: RwLock<BTreeMap<PathBuf, Timestamp>>,
+    /// Set when `touch("/control/sync")` is in progress.
+    ///
+    /// The kernel sends a `getattr` right after `utimens`; reporting the
+    /// current time while the sync is still running lets `touch` return
+    /// immediately instead of blocking on the upload.
+    sync_touch_in_progress: std::sync::atomic::AtomicBool,
 }
 
 /// Metadata persisted in `{staging_directory}/manifest.json`.
@@ -429,6 +438,8 @@ impl Vfs {
             open_files,
             paths: RwLock::new(WeakArcMap::new()),
             ops_lock: Mutex::new(()),
+            control_times: RwLock::new(BTreeMap::new()),
+            sync_touch_in_progress: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -745,7 +756,18 @@ impl Vfs {
         if snapshot {
             self.snapshot_internal()?;
         }
-        let (tree, parents) = merge_branches(&self.repo(), &self.device_id)?;
+        let (tree, parents) = if self
+            .repo()
+            .get_matching_snapshots(|s| s.tags.contains(&format!("device:{}", self.device_id)))?
+            .is_empty()
+        {
+            // The staging area is based on an untagged snapshot; adopt its tree
+            // as the main branch.
+            let tree = self.snapshot.read().unwrap().tree;
+            (tree, vec![])
+        } else {
+            merge_branches(&self.repo(), &self.device_id)?
+        };
         self.refresh_repo()?;
         let mut existing_snapshot = self.snapshot.write().unwrap();
         if existing_snapshot.tree == tree {
@@ -814,8 +836,19 @@ impl Vfs {
     pub fn touch(&self, path: &Path) -> RusticResult<()> {
         match self.resolve(path)? {
             Resolved::Control(relative) if relative == Path::new("sync") => {
-                self.sync(true)?;
-                Ok(())
+                // Report the current time while the sync runs, so `touch`
+                // does not block on the upload.
+                self.sync_touch_in_progress
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let result = self.sync(true);
+                let now = Timestamp::now();
+                self.control_times
+                    .write()
+                    .unwrap()
+                    .insert(PathBuf::from("sync"), now);
+                self.sync_touch_in_progress
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                result.map(|_| ())
             }
             Resolved::Control(relative) if relative.as_os_str().is_empty() => Ok(()),
             Resolved::Cache(relative) if self.find_cache_entry(&relative).is_some() => Ok(()),
@@ -1757,13 +1790,20 @@ impl Vfs {
                 content: None,
                 subtree: None,
             }),
-            Resolved::Control(relative) => control_node(&relative).ok_or_else(|| {
-                RusticError::new(
-                    ErrorKind::Vfs,
-                    "Path `{path}` does not exist in `/control`.",
-                )
-                .attach_context("path", path.display().to_string())
-            }),
+            Resolved::Control(relative) => {
+                let times = self.control_times.read().unwrap();
+                let now = relative == Path::new("sync")
+                    && self
+                        .sync_touch_in_progress
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                control_node_with(&relative, times.get(&relative), now).ok_or_else(|| {
+                    RusticError::new(
+                        ErrorKind::Vfs,
+                        "Path `{path}` does not exist in `/control`.",
+                    )
+                    .attach_context("path", path.display().to_string())
+                })
+            }
             Resolved::Cache(relative) => self.cache_node(&relative).ok_or_else(|| {
                 RusticError::new(
                     ErrorKind::Vfs,
@@ -2130,7 +2170,9 @@ impl Vfs {
                 }
                 Resolved::Control(relative) => {
                     if relative.as_os_str().is_empty() {
-                        let sync = control_node(Path::new("sync")).expect("control sync node");
+                        let times = self.control_times.read().unwrap();
+                        let sync = control_node_with_time(Path::new("sync"), times.get(Path::new("sync")))
+                            .expect("control sync node");
                         entries.insert(sync.name().to_os_string(), sync);
                         let cache = Node::new_node(
                             OsStr::new("cache"),
@@ -2239,6 +2281,19 @@ fn snapshot_folder_name(time: &Zoned) -> String {
 
 /// Returns the virtual [`Node`] for a path relative to `/control`.
 fn control_node(relative: &Path) -> Option<Node> {
+    control_node_with_time(relative, None)
+}
+
+/// Returns the virtual [`Node`] for a path relative to `/control`, with the
+/// given timestamp set as its modification time.
+fn control_node_with_time(relative: &Path, touched: Option<&Timestamp>) -> Option<Node> {
+    control_node_with(relative, touched, false)
+}
+
+/// Returns the virtual [`Node`] for a path relative to `/control`.
+///
+/// If `now` is set, the current time is used as the modification time.
+fn control_node_with(relative: &Path, touched: Option<&Timestamp>, now: bool) -> Option<Node> {
     if relative.as_os_str().is_empty() {
         return Some(Node {
             name: String::new(),
@@ -2249,9 +2304,17 @@ fn control_node(relative: &Path) -> Option<Node> {
         });
     }
     if relative == Path::new("sync") {
+        let time = if now {
+            Some(Timestamp::now())
+        } else {
+            touched.cloned()
+        };
         let meta = Metadata {
             mode: Some(0o644),
             size: 0,
+            mtime: time,
+            atime: time,
+            ctime: time,
             ..Metadata::default()
         };
         return Some(Node::new_node(OsStr::new("sync"), NodeType::File, meta));

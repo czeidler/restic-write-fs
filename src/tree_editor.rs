@@ -4,9 +4,9 @@ use std::{
 };
 
 use rustic_core::{
+    ErrorKind, IndexedTree, Open, Repository, RusticError, RusticResult, TreeId,
     repofile::{Metadata, Node, NodeType, SnapshotSummary, Tree},
     shared_fs::save_trees,
-    ErrorKind, IndexedTree, Open, Repository, RusticError, RusticResult, TreeId,
 };
 
 #[derive(Clone)]
@@ -52,33 +52,57 @@ impl<'a, S: Open + IndexedTree> TreeEditor<'a, S> {
         };
 
         let parent_tree = self.get_tree(path.parent())?;
-        match parent_tree
-            .iter_mut()
-            .find(|entry| entry.node().name == file_name)
-        {
-            Some(existing) => {
-                // Keep the children of an existing directory when replacing it.
-                if let EditTreeNode::MutatedTree(mutated) = existing {
-                    let mut node = node;
-                    node.subtree = mutated.node.subtree;
-                    *existing = EditTreeNode::MutatedTree(MutatedTree {
-                        node,
-                        nodes: std::mem::take(&mut mutated.nodes),
-                    });
-                } else {
-                    *existing = EditTreeNode::Node(node);
-                }
+        let Some(index) = parent_tree
+            .iter()
+            .position(|entry| entry.node().name == file_name)
+        else {
+            if node.is_dir() && node.subtree.is_none() {
+                parent_tree.push(EditTreeNode::MutatedTree(MutatedTree {
+                    node,
+                    nodes: vec![],
+                }));
+            } else {
+                parent_tree.push(EditTreeNode::Node(node));
             }
-            None => {
-                if node.is_dir() && node.subtree.is_none() {
-                    parent_tree.push(EditTreeNode::MutatedTree(MutatedTree {
-                        node,
-                        nodes: vec![],
-                    }));
-                } else {
-                    parent_tree.push(EditTreeNode::Node(node));
-                }
-            }
+            return Ok(());
+        };
+
+        // Replacing a directory must keep its children.
+        let mut kept_nodes = match &mut parent_tree[index] {
+            EditTreeNode::MutatedTree(mutated) => Some(std::mem::take(&mut mutated.nodes)),
+            _ => None,
+        };
+        let existing_subtree = parent_tree[index].node().subtree;
+        let mut kept_subtree = existing_subtree;
+        if kept_nodes.is_none() && node.is_dir() && node.subtree.is_none() {
+            let subtree = existing_subtree.ok_or_else(|| {
+                RusticError::new(ErrorKind::Internal, "Directory node has no subtree")
+                    .attach_context("path", path.display().to_string())
+            })?;
+            let children = self
+                .repo
+                .get_tree(&subtree)?
+                .nodes
+                .into_iter()
+                .map(EditTreeNode::Node)
+                .collect();
+            kept_nodes = Some(children);
+            kept_subtree = Some(subtree);
+        }
+
+        let parent_tree = self.get_tree(path.parent())?;
+        let Some(index) = parent_tree
+            .iter()
+            .position(|entry| entry.node().name == file_name)
+        else {
+            unreachable!("entry existed before reloading the parent tree");
+        };
+        if let Some(nodes) = kept_nodes {
+            let mut node = node;
+            node.subtree = kept_subtree;
+            parent_tree[index] = EditTreeNode::MutatedTree(MutatedTree { node, nodes });
+        } else {
+            parent_tree[index] = EditTreeNode::Node(node);
         }
         Ok(())
     }
@@ -219,12 +243,12 @@ mod tests {
 
     use rustic_backend::BackendOptions;
     use rustic_core::{
-        jiff::Zoned,
-        repofile::{MasterKey, Metadata, Node, NodeType, SnapshotFile, SnapshotSummary},
-        shared_fs::save_blobs,
         BackupOptions, ConfigOptions, Credentials, IndexedFullStatus, KeyOptions, LsOptions,
         ParentOptions, PathList, Repository, RepositoryBackends, RepositoryOptions, RusticResult,
         SnapshotOptions,
+        jiff::Zoned,
+        repofile::{MasterKey, Metadata, Node, NodeType, SnapshotFile, SnapshotSummary},
+        shared_fs::save_blobs,
     };
     use tempfile::TempDir;
 

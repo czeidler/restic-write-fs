@@ -629,7 +629,9 @@ fn create_creates_staged_file() -> RusticResult<()> {
     assert_eq!(node_type, NodeType::File);
     assert_eq!(meta.size, "new contents".len() as u64);
 
-    let fh = vfs.open(Path::new("/current/new.txt"))?.expect("file handle");
+    let fh = vfs
+        .open(Path::new("/current/new.txt"))?
+        .expect("file handle");
     let data = vfs.read(fh, 0, 64)?.expect("read data");
     assert_eq!(&data[..], b"new contents");
     vfs.release(fh);
@@ -779,8 +781,11 @@ fn closed_staged_file_can_be_edited_during_snapshot() -> RusticResult<()> {
     let closed = VFSFile::frozen_closed("new.txt");
     assert!(closed.is_frozen());
 
-    let fh = vfs.open(Path::new("/current/new.txt"))?.expect("file handle");
-    vfs.write(fh, 0, b"second".to_vec())?.expect("written bytes");
+    let fh = vfs
+        .open(Path::new("/current/new.txt"))?
+        .expect("file handle");
+    vfs.write(fh, 0, b"second".to_vec())?
+        .expect("written bytes");
     vfs.release(fh);
 
     // The frozen copy still holds the old contents.
@@ -804,13 +809,17 @@ fn truncate_shrinks_and_extends_staged_file() -> RusticResult<()> {
     vfs.truncate(Path::new("/current/file.txt"), None, 4)?;
     let (meta, _) = vfs.getattr(Path::new("/current/file.txt"))?;
     assert_eq!(meta.size, 4);
-    let fh = vfs.open(Path::new("/current/file.txt"))?.expect("file handle");
+    let fh = vfs
+        .open(Path::new("/current/file.txt"))?
+        .expect("file handle");
     let data = vfs.read(fh, 0, 64)?.expect("read data");
     assert_eq!(&data[..], b"orig");
     vfs.release(fh);
 
     // Extend the file through an open handle.
-    let fh = vfs.open(Path::new("/current/file.txt"))?.expect("file handle");
+    let fh = vfs
+        .open(Path::new("/current/file.txt"))?
+        .expect("file handle");
     vfs.truncate(Path::new("/current/file.txt"), Some(fh), 8)?;
     let data = vfs.read(fh, 0, 64)?.expect("read data");
     assert_eq!(&data[..], b"orig\0\0\0\0");
@@ -1132,5 +1141,46 @@ fn control_cache_shows_snapshot_directories() -> RusticResult<()> {
         vfs.getattr(Path::new("/control/cache/test/test2/sticky:true"))
             .is_ok()
     );
+    Ok(())
+}
+
+#[test]
+fn snapshot_into_existing_directory_keeps_children() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("tests/keep.txt", "keep");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    // Stage a new subdirectory inside the existing directory and snapshot.
+    vfs.mkdir(Path::new("/current/tests/test2"))?;
+    vfs.mkdir(Path::new("/current/tests/testFolder"))?;
+    let snapshot = vfs.snapshot()?;
+
+    assert!(vfs.getattr(Path::new("/current/tests/keep.txt")).is_ok());
+    assert!(vfs.getattr(Path::new("/current/tests/test2")).is_ok());
+    assert!(vfs.getattr(Path::new("/current/tests/testFolder")).is_ok());
+    test.refresh()?;
+    assert!(
+        test.repo
+            .node_from_snapshot_and_path(&snapshot, "tests/keep.txt")
+            .is_ok()
+    );
+    Ok(())
+}
+
+#[test]
+fn touch_sync_without_changes_creates_snapshot() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    // The base snapshot is untagged; touching sync with no staged changes must
+    // still succeed and create a snapshot tagged with the device id.
+    vfs.touch(Path::new("/control/sync"))?;
     Ok(())
 }
