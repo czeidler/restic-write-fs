@@ -167,7 +167,7 @@ impl FilesystemMT for FuseFS {
         _atime: Option<SystemTime>,
         _mtime: Option<SystemTime>,
     ) -> ResultEmpty {
-        self.vfs.touch(path).map_err(|err| {
+        self.vfs.utimens(path).map_err(|err| {
             let code = if self.vfs.getattr(path).is_ok() {
                 libc::EIO
             } else {

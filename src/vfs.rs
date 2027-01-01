@@ -481,20 +481,33 @@ impl Vfs {
     }
 
     /// Returns a read guard to the repository handle.
-    fn repo(&self) -> RepoGuard<'_> {
+    pub(crate) fn repo(&self) -> RepoGuard<'_> {
         RepoGuard(self.repo.read().unwrap())
+    }
+
+    pub(crate) fn cache(&self) -> &Cache {
+        &self.cache
+    }
+
+    pub(crate) fn staging_area(&self) -> &SparseStage {
+        &self.staging_area
+    }
+
+    pub(crate) fn snapshot_file(&self) -> &RwLock<SnapshotFile> {
+        &self.snapshot
+    }
+
+    pub(crate) fn control_times(&self) -> &RwLock<BTreeMap<PathBuf, Timestamp>> {
+        &self.control_times
+    }
+
+    pub(crate) fn sync_touch_in_progress(&self) -> &std::sync::atomic::AtomicBool {
+        &self.sync_touch_in_progress
     }
 
     /// Returns the virtual `/control` tree operating on this VFS's state.
     fn control(&self) -> ControlVfs<'_> {
-        ControlVfs::new(
-            &self.cache,
-            &self.staging_area,
-            &self.repo,
-            &self.snapshot,
-            &self.control_times,
-            &self.sync_touch_in_progress,
-        )
+        ControlVfs::new(self)
     }
 
     /// Reloads the repository index from the backend.
@@ -840,17 +853,8 @@ impl Vfs {
     ///
     /// * If the path does not exist.
     /// * If the sync failed.
-    pub fn touch(&self, path: &Path) -> RusticResult<()> {
+    pub fn utimens(&self, path: &Path) -> RusticResult<()> {
         match self.resolve(path)? {
-            Resolved::Control(relative) if relative == Path::new("sync") => {
-                // Report the current time while the sync runs, so `touch`
-                // does not block on the upload.
-                self.control().set_sync_touch_in_progress(true);
-                let result = self.sync(true);
-                self.control().mark_sync_touched();
-                self.control().set_sync_touch_in_progress(false);
-                result.map(|_| ())
-            }
             Resolved::Control(relative) => self.control().touch(&relative),
             _ => {
                 self.getattr(path)?;

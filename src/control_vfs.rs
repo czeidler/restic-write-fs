@@ -18,7 +18,7 @@ use rustic_core::{
 use crate::{
     SparseStage,
     cache::Cache,
-    vfs::{ACCESS_W_OK, IndexedRepo, RepoGuard},
+    vfs::{ACCESS_W_OK, Vfs},
 };
 
 /// An entry of the virtual `cache` tree.
@@ -68,46 +68,37 @@ fn cache_relative(path: &Path) -> Option<PathBuf> {
 /// e.g. `sync` or `cache/dir/sticky:true`.
 #[derive(Debug)]
 pub struct ControlVfs<'a> {
-    cache: &'a Cache,
-    staging_area: &'a SparseStage,
-    repo: &'a RwLock<Option<IndexedRepo>>,
-    snapshot: &'a RwLock<SnapshotFile>,
-    /// Timestamps of virtual files which have been touched.
-    times: &'a RwLock<BTreeMap<PathBuf, Timestamp>>,
-    /// Set when touching `sync` is in progress.
-    ///
-    /// The kernel sends a `getattr` right after `utimens`; reporting the
-    /// current time while the sync is still running lets `touch` return
-    /// immediately instead of blocking on the upload.
-    sync_touch_in_progress: &'a AtomicBool,
+    vfs: &'a Vfs,
 }
 
 impl<'a> ControlVfs<'a> {
-    pub(crate) fn new(
-        cache: &'a Cache,
-        staging_area: &'a SparseStage,
-        repo: &'a RwLock<Option<IndexedRepo>>,
-        snapshot: &'a RwLock<SnapshotFile>,
-        times: &'a RwLock<BTreeMap<PathBuf, Timestamp>>,
-        sync_touch_in_progress: &'a AtomicBool,
-    ) -> Self {
-        Self {
-            cache,
-            staging_area,
-            repo,
-            snapshot,
-            times,
-            sync_touch_in_progress,
-        }
+    pub(crate) fn new(vfs: &'a Vfs) -> Self {
+        Self { vfs }
     }
 
-    fn repo(&self) -> RepoGuard<'_> {
-        RepoGuard(self.repo.read().unwrap())
+    fn cache(&self) -> &Cache {
+        self.vfs.cache()
+    }
+
+    fn staging_area(&self) -> &SparseStage {
+        self.vfs.staging_area()
+    }
+
+    fn snapshot(&self) -> &RwLock<SnapshotFile> {
+        self.vfs.snapshot_file()
+    }
+
+    fn times(&self) -> &RwLock<BTreeMap<PathBuf, Timestamp>> {
+        self.vfs.control_times()
+    }
+
+    fn sync_touch_in_progress(&self) -> &AtomicBool {
+        self.vfs.sync_touch_in_progress()
     }
 
     /// Records that `sync` was touched, setting its modification time to now.
     pub fn mark_sync_touched(&self) {
-        self.times
+        self.times()
             .write()
             .unwrap()
             .insert(PathBuf::from("sync"), Timestamp::now());
@@ -115,7 +106,7 @@ impl<'a> ControlVfs<'a> {
 
     /// Sets whether touching `sync` is currently in progress.
     pub fn set_sync_touch_in_progress(&self, in_progress: bool) {
-        self.sync_touch_in_progress
+        self.sync_touch_in_progress()
             .store(in_progress, Ordering::SeqCst);
     }
 
@@ -131,8 +122,8 @@ impl<'a> ControlVfs<'a> {
             });
         }
         if path == Path::new("sync") {
-            let times = self.times.read().unwrap();
-            let now = self.sync_touch_in_progress.load(Ordering::SeqCst);
+            let times = self.times().read().unwrap();
+            let now = self.sync_touch_in_progress().load(Ordering::SeqCst);
             return Ok(sync_node(times.get(path), now));
         }
         if let Some(relative) = cache_relative(path) {
@@ -157,7 +148,7 @@ impl<'a> ControlVfs<'a> {
     pub fn dir_entries(&self, path: &Path) -> RusticResult<Vec<Node>> {
         let mut entries: BTreeMap<OsString, Node> = BTreeMap::new();
         if path.as_os_str().is_empty() {
-            let times = self.times.read().unwrap();
+            let times = self.times().read().unwrap();
             let sync = sync_node(times.get(Path::new("sync")), false);
             entries.insert(sync.name().to_os_string(), sync);
             let cache = Node::new_node(OsStr::new("cache"), NodeType::Dir, Metadata::default());
@@ -186,10 +177,21 @@ impl<'a> ControlVfs<'a> {
 
     /// Handles a timestamp update ("touch") of `path`.
     ///
-    /// Touching the root or an existing cache entry is a no-op.
+    /// Touching `sync` triggers `sync` and records the current time as its
+    /// modification time. Touching the root or an existing cache entry is a
+    /// no-op.
     pub fn touch(&self, path: &Path) -> RusticResult<()> {
         if path.as_os_str().is_empty() {
             return Ok(());
+        }
+        if path == Path::new("sync") {
+            // Report the current time while the sync runs, so `touch` does not
+            // block on the upload.
+            self.set_sync_touch_in_progress(true);
+            let result = self.vfs.sync(true);
+            self.mark_sync_touched();
+            self.set_sync_touch_in_progress(false);
+            return result.map(|_| ());
         }
         if let Some(relative) = cache_relative(path) {
             if self.find_cache_entry(&relative).is_some() {
@@ -232,9 +234,9 @@ impl<'a> ControlVfs<'a> {
         if matches!(
             self.find_cache_entry(&relative),
             Some(CacheEntry::StickyFile)
-        ) && self.cache.is_sticky_dir(parent)
+        ) && self.cache().is_sticky_dir(parent)
         {
-            let marker = self.cache.config_directory().join(&relative);
+            let marker = self.cache().config_directory().join(&relative);
             return match fs::remove_file(&marker) {
                 Ok(()) => Ok(()),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -273,7 +275,7 @@ impl<'a> ControlVfs<'a> {
                     .attach_context("path", path.display().to_string()),
             );
         }
-        let dir = self.cache.config_directory().join(&relative);
+        let dir = self.cache().config_directory().join(&relative);
         fs::create_dir_all(&dir).map_err(|err| {
             RusticError::with_source(
                 ErrorKind::InputOutput,
@@ -306,7 +308,7 @@ impl<'a> ControlVfs<'a> {
             )
             .attach_context("path", path.display().to_string()));
         }
-        let dir = self.cache.config_directory().join(&relative);
+        let dir = self.cache().config_directory().join(&relative);
         fs::remove_dir(&dir).map_err(|err| {
             RusticError::with_source(
                 ErrorKind::InvalidInput,
@@ -358,10 +360,10 @@ impl<'a> ControlVfs<'a> {
         if relative.as_os_str().is_empty() {
             return true;
         }
-        if self.cache.config_directory().join(relative).is_dir() {
+        if self.cache().config_directory().join(relative).is_dir() {
             return true;
         }
-        let staged = self.staging_area.files_directory().join(relative);
+        let staged = self.staging_area().files_directory().join(relative);
         if fs::symlink_metadata(&staged).is_ok_and(|metadata| metadata.is_dir()) {
             return true;
         }
@@ -374,19 +376,19 @@ impl<'a> ControlVfs<'a> {
 
     /// Returns the frozen directory of the staging area.
     fn cache_frozen_path(&self) -> PathBuf {
-        self.staging_area.frozen_directory()
+        self.staging_area().frozen_directory()
     }
 
     /// Returns the child directories of `relative` in the current snapshot, or
     /// `None` if `relative` is not a directory in the snapshot.
     fn snapshot_child_dirs(&self, relative: &Path) -> Option<Vec<OsString>> {
-        let tree_id = self.snapshot.read().unwrap().tree;
-        let node = self.repo().node_from_path(tree_id, relative).ok()?;
+        let tree_id = self.snapshot().read().unwrap().tree;
+        let node = self.vfs.repo().node_from_path(tree_id, relative).ok()?;
         if !node.is_dir() {
             return None;
         }
         let subtree = node.subtree?;
-        let tree = self.repo().get_tree(&subtree).ok()?;
+        let tree = self.vfs.repo().get_tree(&subtree).ok()?;
         Some(
             tree.nodes
                 .into_iter()
@@ -404,9 +406,9 @@ impl<'a> ControlVfs<'a> {
             names.extend(children);
         }
         for dir in [
-            self.staging_area.files_directory().join(relative),
+            self.staging_area().files_directory().join(relative),
             self.cache_frozen_path().join(relative),
-            self.cache.config_directory().join(relative),
+            self.cache().config_directory().join(relative),
         ] {
             let entries = match fs::read_dir(&dir) {
                 Ok(entries) => entries,
@@ -444,7 +446,7 @@ impl<'a> ControlVfs<'a> {
         entries: &mut BTreeMap<OsString, Node>,
     ) -> RusticResult<()> {
         for name in self.cache_child_dirs(relative)? {
-            if self.staging_area.is_deleted(&relative.join(&name)) {
+            if self.staging_area().is_deleted(&relative.join(&name)) {
                 continue;
             }
             entries.insert(
@@ -453,7 +455,7 @@ impl<'a> ControlVfs<'a> {
             );
         }
         if self.cache_dir_exists(relative) {
-            let name = if self.cache.is_sticky_dir(relative) {
+            let name = if self.cache().is_sticky_dir(relative) {
                 Cache::STICKY_TRUE
             } else {
                 Cache::STICKY_FALSE
@@ -479,7 +481,7 @@ impl<'a> ControlVfs<'a> {
         if !self.cache_dir_exists(parent) {
             return None;
         }
-        let sticky = self.cache.is_sticky_dir(parent);
+        let sticky = self.cache().is_sticky_dir(parent);
         if (name == Cache::STICKY_TRUE) == sticky {
             Some(CacheEntry::StickyFile)
         } else {
@@ -511,7 +513,7 @@ impl<'a> ControlVfs<'a> {
                     )
                     .attach_context("path", new_relative.display().to_string()));
                 };
-                let directory = self.cache.config_directory().join(parent);
+                let directory = self.cache().config_directory().join(parent);
                 let marker = directory.join(name);
                 match name {
                     Cache::STICKY_TRUE => {
@@ -559,7 +561,7 @@ impl<'a> ControlVfs<'a> {
                 }
             }
             CacheEntry::Dir => {
-                let source = self.cache.config_directory().join(relative);
+                let source = self.cache().config_directory().join(relative);
                 if !source.is_dir() {
                     return Err(RusticError::new(
                         ErrorKind::InvalidInput,
@@ -567,7 +569,7 @@ impl<'a> ControlVfs<'a> {
                     )
                     .attach_context("path", relative.display().to_string()));
                 }
-                let destination = self.cache.config_directory().join(new_relative);
+                let destination = self.cache().config_directory().join(new_relative);
                 if let Some(dir) = destination.parent() {
                     fs::create_dir_all(dir).map_err(|err| {
                         RusticError::with_source(

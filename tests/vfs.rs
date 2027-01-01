@@ -694,7 +694,7 @@ fn touching_control_sync_creates_snapshot() -> RusticResult<()> {
         std::ffi::OsStr::new("user.test"),
         b"value",
     )?;
-    vfs.touch(Path::new("/control/sync"))?;
+    vfs.utimens(Path::new("/control/sync"))?;
     test.refresh()?;
 
     let snapshot = test
@@ -724,7 +724,7 @@ fn touching_regular_path_is_noop() -> RusticResult<()> {
     let base = tempfile::tempdir().unwrap();
     let vfs = vfs_for(&test, base.path())?;
 
-    vfs.touch(Path::new("/current/file.txt"))?;
+    vfs.utimens(Path::new("/current/file.txt"))?;
     assert_eq!(vfs.dir_entries_from_path(Path::new("/snapshots"))?.len(), 1);
     Ok(())
 }
@@ -1181,7 +1181,7 @@ fn touch_sync_without_changes_creates_snapshot() -> RusticResult<()> {
 
     // The base snapshot is untagged; touching sync with no staged changes must
     // still succeed and create a snapshot tagged with the device id.
-    vfs.touch(Path::new("/control/sync"))?;
+    vfs.utimens(Path::new("/control/sync"))?;
     Ok(())
 }
 
