@@ -462,14 +462,19 @@ impl VFSFile {
             let mut handle = handle;
             open_file.store_in_cache(&mut handle, cache)?;
             *file = VFSOpenFile::ReadFile(open_file);
-            fs::remove_file(&frozen).map_err(|err| {
-                RusticError::with_source(
-                    ErrorKind::InputOutput,
-                    "Failed to remove frozen file `{frozen}`.",
-                    err,
-                )
-                .attach_context("frozen", frozen.display().to_string())
-            })?;
+            match fs::remove_file(&frozen) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to remove frozen file `{frozen}`.",
+                        err,
+                    )
+                    .attach_context("frozen", frozen.display().to_string()));
+                }
+            }
+            crate::sparse_stage::remove_empty_parents(&frozen, frozen_directory);
         } else {
             // No frozen content known; move it back into the live staging area.
             let handle = File::options()

@@ -1184,3 +1184,71 @@ fn touch_sync_without_changes_creates_snapshot() -> RusticResult<()> {
     vfs.touch(Path::new("/control/sync"))?;
     Ok(())
 }
+
+#[test]
+fn snapshot_removes_frozen_directory() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    let fh = vfs.create(Path::new("/current/dir/new.txt"))?;
+    vfs.write(fh, 0, b"contents".to_vec())?.expect("written");
+    vfs.release(fh);
+
+    vfs.snapshot()?;
+    let frozen = base.path().join("staging/frozen");
+    let remaining: Vec<_> = walk(&frozen);
+    assert!(
+        remaining.is_empty(),
+        "staging/frozen not cleaned: {remaining:?}"
+    );
+    Ok(())
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut result = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return result;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            result.extend(walk(&path));
+        } else {
+            result.push(path);
+        }
+    }
+    result
+}
+
+#[test]
+fn snapshot_restores_orphaned_frozen_files() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    // Simulate frozen files left behind by an aborted snapshot.
+    let frozen = base.path().join("staging/frozen/dir/leftover.txt");
+    fs::create_dir_all(frozen.parent().unwrap()).unwrap();
+    fs::write(&frozen, b"leftover").unwrap();
+
+    let snapshot = vfs.snapshot()?;
+    test.refresh()?;
+
+    let node = test
+        .repo
+        .node_from_snapshot_and_path(&snapshot, "dir/leftover.txt")?;
+    assert_eq!(node.meta.size, 8);
+    let remaining: Vec<_> = walk(&base.path().join("staging/frozen"));
+    assert!(
+        remaining.is_empty(),
+        "staging/frozen not cleaned: {remaining:?}"
+    );
+    Ok(())
+}

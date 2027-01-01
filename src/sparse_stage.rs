@@ -588,6 +588,106 @@ impl SparseStage {
         self.staging_directory.join(Self::FROZEN)
     }
 
+    /// Moves frozen files which are not owned by any handle back into the live
+    /// staging area.
+    ///
+    /// Frozen files are normally removed when they are unfrozen at the end of a
+    /// snapshot. Files left behind (for example by an aborted snapshot) are
+    /// reclaimed here so they are committed and cleaned up by the next
+    /// snapshot.
+    ///
+    /// # Arguments
+    ///
+    /// * `owned` - Paths of frozen files which are still owned by open handles
+    ///
+    /// # Errors
+    ///
+    /// * If a frozen file could not be moved back into the staging area.
+    pub fn reclaim_orphaned_frozen(&self, owned: &BTreeSet<PathBuf>) -> RusticResult<()> {
+        let frozen_directory = self.frozen_directory();
+        for path in collect_paths(&frozen_directory)? {
+            if owned.contains(&path) {
+                continue;
+            }
+            let frozen = frozen_directory.join(&path);
+            let live = self.files_directory().join(&path);
+            let metadata = fs::symlink_metadata(&frozen).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to read metadata of frozen path `{frozen}`.",
+                    err,
+                )
+                .attach_context("path", frozen.display().to_string())
+            })?;
+            if metadata.is_dir() {
+                continue;
+            }
+            if live.exists() {
+                // A newer live version exists; the frozen copy is stale.
+                fs::remove_file(&frozen).map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to remove orphaned frozen file `{frozen}`.",
+                        err,
+                    )
+                    .attach_context("path", frozen.display().to_string())
+                })?;
+            } else {
+                if let Some(parent) = live.parent() {
+                    fs::create_dir_all(parent).map_err(|err| {
+                        RusticError::with_source(
+                            ErrorKind::InputOutput,
+                            "Failed to create staging directory `{parent}`.",
+                            err,
+                        )
+                        .attach_context("path", parent.display().to_string())
+                    })?;
+                }
+                fs::rename(&frozen, &live).map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to restore frozen file `{frozen}` to `{live}`.",
+                        err,
+                    )
+                    .attach_context("frozen", frozen.display().to_string())
+                    .attach_context("live", live.display().to_string())
+                })?;
+            }
+            remove_empty_parents(&frozen, &frozen_directory);
+        }
+        Ok(())
+    }
+
+    /// Removes the frozen directories when they are empty.
+    ///
+    /// Called at the end of a snapshot, once all frozen files have been
+    /// unfrozen.
+    ///
+    /// # Errors
+    ///
+    /// * If a frozen directory could not be removed.
+    pub fn cleanup_frozen(&self) -> RusticResult<()> {
+        for directory in [self.frozen_directory(), self.frozen_deleted_directory()] {
+            match fs::remove_dir(&directory) {
+                Ok(()) => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                    ) => {}
+                Err(err) => {
+                    return Err(RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to remove frozen directory `{}`.",
+                        err,
+                    )
+                    .attach_context("path", directory.display().to_string()));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Moves all deletion markers into the frozen deleted directory.
     ///
     /// Deletions which arrive while a snapshot is being committed are written
@@ -1039,7 +1139,7 @@ fn staged_symlink(_target: &Path, _link: &Path) -> RusticResult<()> {
 }
 
 /// Removes empty parent directories of `path` up to, but not including, `base`.
-fn remove_empty_parents(path: &Path, base: &Path) {
+pub(crate) fn remove_empty_parents(path: &Path, base: &Path) {
     let mut current = path.parent();
     while let Some(parent) = current {
         if parent == base || !parent.starts_with(base) {

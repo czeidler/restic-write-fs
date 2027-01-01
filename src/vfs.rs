@@ -631,6 +631,18 @@ impl Vfs {
     fn snapshot_internal(&self) -> RusticResult<rustic_core::repofile::SnapshotFile> {
         let frozen_directory = self.staging_area.staging_directory().join("frozen");
 
+        // Restore frozen files which are no longer owned by any open handle
+        // (for example left over from an aborted snapshot).
+        let owned_frozen: BTreeSet<PathBuf> = self
+            .open_files
+            .read()
+            .unwrap()
+            .values()
+            .filter(|file| file.is_frozen())
+            .map(|file| file.path())
+            .collect();
+        self.staging_area.reclaim_orphaned_frozen(&owned_frozen)?;
+
         // Freeze open staged files and remember which paths were frozen.
         {
             let open_files = self.open_files.read().unwrap();
@@ -672,6 +684,9 @@ impl Vfs {
             if !file.is_frozen() {
                 continue;
             }
+            if !frozen_directory.join(file.path()).exists() {
+                continue;
+            }
             let node = self
                 .repo()
                 .node_from_snapshot_and_path(&snapshot, &file.path().to_string_lossy())
@@ -704,6 +719,8 @@ impl Vfs {
             }
             _ = open_files.remove(&fh);
         }
+        drop(open_files);
+        self.staging_area.cleanup_frozen()?;
         Ok(snapshot)
     }
 
