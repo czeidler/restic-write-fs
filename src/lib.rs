@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod control_vfs;
 pub mod fuse_fs;
 pub mod vfs;
 pub mod vfs_file;
