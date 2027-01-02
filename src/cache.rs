@@ -196,6 +196,17 @@ impl Cache {
         self.blob_path(id.to_hex().as_str()).is_file()
     }
 
+    /// Returns the size in bytes of the cached blob with the given hash.
+    ///
+    /// Returns `None` if the blob is not cached.
+    #[must_use]
+    pub fn cached_blob_size(&self, hash: &str) -> Option<u64> {
+        fs::metadata(self.blob_path(hash))
+            .ok()
+            .filter(|metadata| metadata.is_file())
+            .map(|metadata| metadata.len())
+    }
+
     /// Reads the blob with the given id from the cache.
     ///
     /// Returns `None` if the blob is not cached.

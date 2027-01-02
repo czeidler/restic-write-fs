@@ -1428,3 +1428,48 @@ fn control_cache_orphan_lists_and_removes_orphaned_blobs() -> RusticResult<()> {
     assert!(names(Path::new("/control/cache/orphan"))?.is_empty());
     Ok(())
 }
+
+#[test]
+fn control_cache_entries_report_sizes() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("dir/file.txt", "cached contents");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    // Populate the cache with the file's blobs.
+    let fh = vfs
+        .open(Path::new("/current/dir/file.txt"))?
+        .expect("file handle");
+    vfs.read(fh, 0, 64)?;
+    vfs.release(fh);
+
+    let (meta, _) = vfs.getattr(Path::new("/control/cache/files/dir/file.txt"))?;
+    assert_eq!(meta.size, "cached contents".len() as u64);
+    let (meta, _) = vfs.getattr(Path::new("/control/cache/files/dir"))?;
+    assert_eq!(meta.size, "cached contents".len() as u64);
+    let (meta, _) = vfs.getattr(Path::new("/control/cache/files"))?;
+    assert_eq!(meta.size, "cached contents".len() as u64);
+
+    // Add an orphan blob and check that its size is reported.
+    let orphan: rustic_core::DataId = format!("{:064x}", 42).parse().unwrap();
+    let orphan_hash = orphan.to_hex().as_str().to_string();
+    let blob_dir = base.path().join("cache/blobs").join(&orphan_hash[..2]);
+    fs::create_dir_all(&blob_dir).unwrap();
+    fs::write(blob_dir.join(&orphan_hash), b"orphan").unwrap();
+
+    let (meta, _) = vfs.getattr(Path::new(&format!(
+        "/control/cache/orphan/{}/{orphan_hash}",
+        &orphan_hash[..2]
+    )))?;
+    assert_eq!(meta.size, 6);
+    let (meta, _) = vfs.getattr(Path::new(&format!(
+        "/control/cache/orphan/{}",
+        &orphan_hash[..2]
+    )))?;
+    assert_eq!(meta.size, 6);
+    let (meta, _) = vfs.getattr(Path::new("/control/cache/orphan"))?;
+    assert_eq!(meta.size, 6);
+    Ok(())
+}

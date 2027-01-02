@@ -31,12 +31,26 @@ enum CacheEntry {
 
 /// Returns the virtual [`Node`] for a sticky marker file.
 fn virtual_file_node(name: &OsStr) -> Node {
+    virtual_file_node_with_size(name, 0)
+}
+
+/// Returns the virtual [`Node`] for a file with the given size.
+fn virtual_file_node_with_size(name: &OsStr, size: u64) -> Node {
     let meta = Metadata {
         mode: Some(0o644),
-        size: 0,
+        size,
         ..Metadata::default()
     };
     Node::new_node(name, NodeType::File, meta)
+}
+
+/// Returns the virtual [`Node`] for a directory with the given size.
+fn virtual_dir_node_with_size(name: &OsStr, size: u64) -> Node {
+    let meta = Metadata {
+        size,
+        ..Metadata::default()
+    };
+    Node::new_node(name, NodeType::Dir, meta)
 }
 
 /// Returns the virtual [`Node`] for the `sync` file.
@@ -121,6 +135,8 @@ struct CachedFile {
     path: PathBuf,
     /// Whether only some of the file's blobs are cached.
     partial: bool,
+    /// Total size of the cached blobs of the file.
+    size: u64,
 }
 
 /// The virtual `control` tree of a [`Vfs`](crate::vfs::Vfs).
@@ -506,16 +522,21 @@ impl<'a> ControlVfs<'a> {
                 && let Some(content) = &node.content
                 && !content.is_empty()
             {
-                let cached = content
-                    .iter()
-                    .filter(|id| self.cache().contains_blob(id))
-                    .count();
+                let mut cached = 0usize;
+                let mut size = 0u64;
+                for id in content {
+                    if let Some(blob_size) = self.cache().cached_blob_size(id.to_hex().as_str()) {
+                        cached += 1;
+                        size += blob_size;
+                    }
+                }
                 if cached == 0 {
                     continue;
                 }
                 files.push(CachedFile {
                     path,
                     partial: cached < content.len(),
+                    size,
                 });
             }
         }
@@ -524,14 +545,11 @@ impl<'a> ControlVfs<'a> {
 
     /// Returns the virtual [`Node`] for a path relative to `cache/files`.
     fn files_node(&self, relative: &Path, path: &Path) -> RusticResult<Node> {
-        if relative.as_os_str().is_empty() {
-            return Ok(Node::new_node(
-                OsStr::new(CACHE_FILES),
-                NodeType::Dir,
-                Metadata::default(),
-            ));
-        }
         let files = self.cached_files()?;
+        if relative.as_os_str().is_empty() {
+            let size = files.iter().map(|file| file.size).sum();
+            return Ok(virtual_dir_node_with_size(OsStr::new(CACHE_FILES), size));
+        }
         let is_dir = files
             .iter()
             .any(|file| file.path != relative && file.path.starts_with(relative));
@@ -540,7 +558,12 @@ impl<'a> ControlVfs<'a> {
                 RusticError::new(ErrorKind::Vfs, "Path `{path}` does not exist in `cache`.")
                     .attach_context("path", path.display().to_string())
             })?;
-            return Ok(Node::new_node(name, NodeType::Dir, Metadata::default()));
+            let size = files
+                .iter()
+                .filter(|file| file.path.starts_with(relative))
+                .map(|file| file.size)
+                .sum();
+            return Ok(virtual_dir_node_with_size(name, size));
         }
         let parent = relative.parent().unwrap_or_else(|| Path::new(""));
         let name = relative.file_name().ok_or_else(|| {
@@ -552,7 +575,7 @@ impl<'a> ControlVfs<'a> {
                 && let Some(file_name) = file.path.file_name()
                 && cache_file_name(file_name, file.partial) == name
             {
-                return Ok(virtual_file_node(name));
+                return Ok(virtual_file_node_with_size(name, file.size));
             }
         }
         Err(
@@ -586,13 +609,16 @@ impl<'a> ControlVfs<'a> {
                 continue;
             };
             if components.next().is_some() {
-                entries.insert(
-                    name.to_os_string(),
-                    Node::new_node(name, NodeType::Dir, Metadata::default()),
-                );
+                entries
+                    .entry(name.to_os_string())
+                    .and_modify(|node| node.meta.size += file.size)
+                    .or_insert_with(|| virtual_dir_node_with_size(name, file.size));
             } else {
                 let display = cache_file_name(name, file.partial);
-                entries.insert(display.clone(), virtual_file_node(&display));
+                entries.insert(
+                    display.clone(),
+                    virtual_file_node_with_size(&display, file.size),
+                );
             }
         }
         Ok(entries.into_values().collect())
@@ -614,14 +640,14 @@ impl<'a> ControlVfs<'a> {
 
     /// Returns the virtual [`Node`] for a path relative to `cache/orphan`.
     fn orphan_node(&self, relative: &Path, path: &Path) -> RusticResult<Node> {
-        if relative.as_os_str().is_empty() {
-            return Ok(Node::new_node(
-                OsStr::new(CACHE_ORPHAN),
-                NodeType::Dir,
-                Metadata::default(),
-            ));
-        }
         let blobs = self.orphan_blobs()?;
+        if relative.as_os_str().is_empty() {
+            let size = blobs
+                .iter()
+                .filter_map(|hash| self.cache().cached_blob_size(hash))
+                .sum();
+            return Ok(virtual_dir_node_with_size(OsStr::new(CACHE_ORPHAN), size));
+        }
         let mut components = relative.components();
         let Some(std::path::Component::Normal(first)) = components.next() else {
             return Err(RusticError::new(
@@ -633,24 +659,32 @@ impl<'a> ControlVfs<'a> {
         let first = first.to_string_lossy();
         match components.next() {
             None => {
-                if blobs.iter().any(|hash| blob_prefix(hash) == first.as_ref()) {
-                    Ok(Node::new_node(
-                        OsStr::new(first.as_ref()),
-                        NodeType::Dir,
-                        Metadata::default(),
-                    ))
-                } else {
+                let matching: Vec<_> = blobs
+                    .iter()
+                    .filter(|hash| blob_prefix(hash) == first.as_ref())
+                    .collect();
+                if matching.is_empty() {
                     Err(RusticError::new(
                         ErrorKind::Vfs,
                         "Path `{path}` does not exist in `cache`.",
                     )
                     .attach_context("path", path.display().to_string()))
+                } else {
+                    let size = matching
+                        .iter()
+                        .filter_map(|hash| self.cache().cached_blob_size(hash))
+                        .sum();
+                    Ok(virtual_dir_node_with_size(OsStr::new(first.as_ref()), size))
                 }
             }
             Some(std::path::Component::Normal(name)) if components.next().is_none() => {
                 let name = name.to_string_lossy();
                 if blob_prefix(&name) == first.as_ref() && blobs.contains(name.as_ref()) {
-                    Ok(virtual_file_node(OsStr::new(name.as_ref())))
+                    let size = self
+                        .cache()
+                        .cached_blob_size(name.as_ref())
+                        .unwrap_or_default();
+                    Ok(virtual_file_node_with_size(OsStr::new(name.as_ref()), size))
                 } else {
                     Err(RusticError::new(
                         ErrorKind::Vfs,
@@ -683,13 +717,17 @@ impl<'a> ControlVfs<'a> {
                 continue;
             }
             let prefix = blob_prefix(&hash);
+            let size = self.cache().cached_blob_size(&hash).unwrap_or_default();
             if relative.as_os_str().is_empty() {
-                entries.insert(
-                    OsString::from(prefix),
-                    Node::new_node(OsStr::new(prefix), NodeType::Dir, Metadata::default()),
-                );
+                entries
+                    .entry(OsString::from(prefix))
+                    .and_modify(|node| node.meta.size += size)
+                    .or_insert_with(|| virtual_dir_node_with_size(OsStr::new(prefix), size));
             } else {
-                entries.insert(OsString::from(&hash), virtual_file_node(OsStr::new(&hash)));
+                entries.insert(
+                    OsString::from(&hash),
+                    virtual_file_node_with_size(OsStr::new(&hash), size),
+                );
             }
         }
         Ok(entries.into_values().collect())
