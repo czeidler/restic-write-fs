@@ -1040,45 +1040,55 @@ fn control_cache_tree_manages_sticky_markers() -> RusticResult<()> {
     let base = tempfile::tempdir().unwrap();
     let vfs = vfs_for(&test, base.path())?;
 
-    // The root shows a virtual sticky:false file.
-    let (meta, node_type) = vfs.getattr(Path::new("/control/cache/sticky:false"))?;
-    assert_eq!(node_type, NodeType::File);
-    assert_eq!(meta.size, 0);
-
+    // The cache root exposes the config, files and orphan directories.
     let names: Vec<_> = vfs
         .dir_entries_from_path(Path::new("/control/cache"))?
         .into_iter()
         .map(|node| node.name().into_owned())
         .collect();
-    assert!(names.contains(&std::ffi::OsString::from("sticky:false")));
+    assert!(names.contains(&std::ffi::OsString::from("config")));
+    assert!(names.contains(&std::ffi::OsString::from("files")));
+    assert!(names.contains(&std::ffi::OsString::from("orphan")));
+    assert!(!names.contains(&std::ffi::OsString::from("sticky:false")));
+
+    // The config root shows a virtual sticky:false file.
+    let (meta, node_type) = vfs.getattr(Path::new("/control/cache/config/sticky:false"))?;
+    assert_eq!(node_type, NodeType::File);
+    assert_eq!(meta.size, 0);
+    let config_names: Vec<_> = vfs
+        .dir_entries_from_path(Path::new("/control/cache/config"))?
+        .into_iter()
+        .map(|node| node.name().into_owned())
+        .collect();
+    assert!(config_names.contains(&std::ffi::OsString::from("sticky:false")));
 
     // Creating a directory configures it and shows its own sticky:false file.
-    vfs.mkdir(Path::new("/control/cache/dir"))?;
-    let (_, node_type) = vfs.getattr(Path::new("/control/cache/dir"))?;
+    vfs.mkdir(Path::new("/control/cache/config/dir"))?;
+    let (_, node_type) = vfs.getattr(Path::new("/control/cache/config/dir"))?;
     assert_eq!(node_type, NodeType::Dir);
-    vfs.getattr(Path::new("/control/cache/dir/sticky:false"))?;
+    vfs.getattr(Path::new("/control/cache/config/dir/sticky:false"))?;
 
     // Renaming to sticky:true creates the marker file on disk.
     vfs.rename(
-        Path::new("/control/cache/dir/sticky:false"),
-        Path::new("/control/cache/dir/sticky:true"),
+        Path::new("/control/cache/config/dir/sticky:false"),
+        Path::new("/control/cache/config/dir/sticky:true"),
     )?;
-    let marker = base.path().join("cache-config/dir/sticky:true");
+    let marker = base.path().join("cache/config/dir/sticky:true");
     assert!(marker.is_file());
     assert!(
-        vfs.getattr(Path::new("/control/cache/dir/sticky:true"))
+        vfs.getattr(Path::new("/control/cache/config/dir/sticky:true"))
             .is_ok()
     );
     assert!(
-        vfs.getattr(Path::new("/control/cache/dir/sticky:false"))
+        vfs.getattr(Path::new("/control/cache/config/dir/sticky:false"))
             .is_err()
     );
 
     // Renaming to any other name fails.
     assert!(
         vfs.rename(
-            Path::new("/control/cache/dir/sticky:true"),
-            Path::new("/control/cache/dir/other"),
+            Path::new("/control/cache/config/dir/sticky:true"),
+            Path::new("/control/cache/config/dir/other"),
         )
         .is_err()
     );
@@ -1086,18 +1096,18 @@ fn control_cache_tree_manages_sticky_markers() -> RusticResult<()> {
 
     // Renaming back to sticky:false deletes the marker file.
     vfs.rename(
-        Path::new("/control/cache/dir/sticky:true"),
-        Path::new("/control/cache/dir/sticky:false"),
+        Path::new("/control/cache/config/dir/sticky:true"),
+        Path::new("/control/cache/config/dir/sticky:false"),
     )?;
     assert!(!marker.exists());
     assert!(
-        vfs.getattr(Path::new("/control/cache/dir/sticky:false"))
+        vfs.getattr(Path::new("/control/cache/config/dir/sticky:false"))
             .is_ok()
     );
 
     // Removing the configured directory works.
-    vfs.rmdir(Path::new("/control/cache/dir"))?;
-    assert!(vfs.getattr(Path::new("/control/cache/dir")).is_err());
+    vfs.rmdir(Path::new("/control/cache/config/dir"))?;
+    assert!(vfs.getattr(Path::new("/control/cache/config/dir")).is_err());
     Ok(())
 }
 
@@ -1111,34 +1121,37 @@ fn control_cache_shows_snapshot_directories() -> RusticResult<()> {
     let vfs = vfs_for(&test, base.path())?;
 
     let names: Vec<_> = vfs
-        .dir_entries_from_path(Path::new("/control/cache"))?
+        .dir_entries_from_path(Path::new("/control/cache/config"))?
         .into_iter()
         .map(|node| node.name().into_owned())
         .collect();
     assert!(names.contains(&std::ffi::OsString::from("test")));
-    assert!(vfs.getattr(Path::new("/control/cache/test")).is_ok());
+    assert!(vfs.getattr(Path::new("/control/cache/config/test")).is_ok());
     assert!(
-        vfs.getattr(Path::new("/control/cache/test/sticky:false"))
+        vfs.getattr(Path::new("/control/cache/config/test/sticky:false"))
             .is_ok()
     );
-    assert!(vfs.getattr(Path::new("/control/cache/test/test2")).is_ok());
     assert!(
-        vfs.getattr(Path::new("/control/cache/test/test2/sticky:false"))
+        vfs.getattr(Path::new("/control/cache/config/test/test2"))
+            .is_ok()
+    );
+    assert!(
+        vfs.getattr(Path::new("/control/cache/config/test/test2/sticky:false"))
             .is_ok()
     );
 
     // Making a snapshot directory sticky creates the config dir and marker.
     vfs.rename(
-        Path::new("/control/cache/test/test2/sticky:false"),
-        Path::new("/control/cache/test/test2/sticky:true"),
+        Path::new("/control/cache/config/test/test2/sticky:false"),
+        Path::new("/control/cache/config/test/test2/sticky:true"),
     )?;
     assert!(
         base.path()
-            .join("cache-config/test/test2/sticky:true")
+            .join("cache/config/test/test2/sticky:true")
             .is_file()
     );
     assert!(
-        vfs.getattr(Path::new("/control/cache/test/test2/sticky:true"))
+        vfs.getattr(Path::new("/control/cache/config/test/test2/sticky:true"))
             .is_ok()
     );
     Ok(())

@@ -30,8 +30,8 @@ impl Cache {
     /// The subdirectory holding links to the blobs, named by their path.
     const PATHS: &'static str = "paths";
 
-    /// The subdirectory of the writefs directory holding the cache configuration.
-    const CONFIG: &'static str = "cache-config";
+    /// The subdirectory of the cache directory holding the cache configuration.
+    const CONFIG: &'static str = "config";
 
     /// Name of the marker file marking a directory as sticky.
     pub const STICKY_TRUE: &'static str = "sticky:true";
@@ -59,13 +59,7 @@ impl Cache {
     /// * If the cache directories could not be created.
     pub fn with_max_size(dir: impl Into<PathBuf>, max_size: u64) -> RusticResult<Self> {
         let dir = dir.into();
-        let config_dir = dir
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .map_or_else(
-                || dir.join(Self::CONFIG),
-                |parent| parent.join(Self::CONFIG),
-            );
+        let config_dir = dir.join(Self::CONFIG);
         for path in [
             dir.join(Self::BLOBS),
             dir.join(Self::PATHS),

@@ -77,6 +77,9 @@ const CACHE_FILES: &str = "files";
 /// Name of the virtual directory listing orphaned cached blobs.
 const CACHE_ORPHAN: &str = "orphan";
 
+/// Name of the virtual directory exposing the cache configuration.
+const CACHE_CONFIG: &str = "config";
+
 /// Maximum length of the virtual file names shown below `cache/files`.
 const MAX_CACHE_FILE_NAME_LEN: usize = 256;
 
@@ -100,6 +103,14 @@ fn files_relative(path: &Path) -> Option<PathBuf> {
 fn orphan_relative(path: &Path) -> Option<PathBuf> {
     cache_relative(path)?
         .strip_prefix(CACHE_ORPHAN)
+        .ok()
+        .map(Path::to_path_buf)
+}
+
+/// Returns the path relative to `cache/config` if `path` is within it.
+fn config_relative(path: &Path) -> Option<PathBuf> {
+    cache_relative(path)?
+        .strip_prefix(CACHE_CONFIG)
         .ok()
         .map(Path::to_path_buf)
 }
@@ -209,6 +220,9 @@ impl<'a> ControlVfs<'a> {
         if let Some(relative) = orphan_relative(path) {
             return self.orphan_node(&relative, path);
         }
+        if let Some(relative) = config_relative(path) {
+            return self.config_node(&relative, path);
+        }
         if let Some(relative) = cache_relative(path) {
             return self.cache_node(&relative).ok_or_else(|| {
                 RusticError::new(ErrorKind::Vfs, "Path `{path}` does not exist in `cache`.")
@@ -244,18 +258,25 @@ impl<'a> ControlVfs<'a> {
         if let Some(relative) = orphan_relative(path) {
             return self.orphan_entries(&relative, path);
         }
-        if let Some(relative) = cache_relative(path) {
-            let node = self.cache_node(&relative).ok_or_else(|| {
-                RusticError::new(ErrorKind::Vfs, "Path `{path}` does not exist in `cache`.")
-                    .attach_context("path", path.display().to_string())
-            })?;
+        if let Some(relative) = config_relative(path) {
+            let node = self.config_node(&relative, path)?;
             if !node.is_dir() {
                 return Err(
                     RusticError::new(ErrorKind::Vfs, "Path `{path}` is not a directory.")
                         .attach_context("path", path.display().to_string()),
                 );
             }
-            self.cache_entries(&relative, &mut entries)?;
+            self.config_entries(&relative, &mut entries)?;
+            return Ok(entries.into_values().collect());
+        }
+        if let Some(relative) = cache_relative(path) {
+            if !relative.as_os_str().is_empty() {
+                return Err(
+                    RusticError::new(ErrorKind::Vfs, "Path `{path}` is not a directory.")
+                        .attach_context("path", path.display().to_string()),
+                );
+            }
+            self.cache_entries(&mut entries);
             return Ok(entries.into_values().collect());
         }
         Err(
@@ -289,6 +310,16 @@ impl<'a> ControlVfs<'a> {
         if let Some(relative) = orphan_relative(path) {
             self.orphan_node(&relative, path)?;
             return Ok(());
+        }
+        if let Some(relative) = config_relative(path) {
+            if self.find_cache_entry(&relative).is_some() {
+                return Ok(());
+            }
+            return Err(RusticError::new(
+                ErrorKind::Vfs,
+                "Path `{path}` does not exist in `cache`.",
+            )
+            .attach_context("path", path.display().to_string()));
         }
         if let Some(relative) = cache_relative(path) {
             if self.find_cache_entry(&relative).is_some() {
@@ -339,7 +370,7 @@ impl<'a> ControlVfs<'a> {
             }
             return self.remove_orphan_entry(&relative, path);
         }
-        let Some(relative) = cache_relative(path) else {
+        let Some(relative) = config_relative(path) else {
             return Err(
                 RusticError::new(ErrorKind::Unsupported, "Cannot remove `{path}`.")
                     .attach_context("path", path.display().to_string()),
@@ -371,18 +402,13 @@ impl<'a> ControlVfs<'a> {
 
     /// Creates a directory in the cache configuration.
     pub fn mkdir(&self, path: &Path) -> RusticResult<()> {
-        if files_relative(path).is_some()
-            || orphan_relative(path).is_some()
-            || cache_relative(path).is_some_and(|relative| {
-                relative == Path::new(CACHE_ORPHAN) || relative == Path::new(CACHE_FILES)
-            })
-        {
+        if files_relative(path).is_some() || orphan_relative(path).is_some() {
             return Err(
                 RusticError::new(ErrorKind::Unsupported, "Cannot create `{path}`.")
                     .attach_context("path", path.display().to_string()),
             );
         }
-        let Some(relative) = cache_relative(path) else {
+        let Some(relative) = config_relative(path) else {
             return Err(
                 RusticError::new(ErrorKind::Unsupported, "Cannot create `{path}`.")
                     .attach_context("path", path.display().to_string()),
@@ -432,7 +458,7 @@ impl<'a> ControlVfs<'a> {
             }
             return self.remove_orphan_dir(&relative, path);
         }
-        let Some(relative) = cache_relative(path) else {
+        let Some(relative) = config_relative(path) else {
             return Err(
                 RusticError::new(ErrorKind::Unsupported, "Cannot remove `{path}`.")
                     .attach_context("path", path.display().to_string()),
@@ -469,12 +495,6 @@ impl<'a> ControlVfs<'a> {
             || files_relative(new_path).is_some()
             || orphan_relative(path).is_some()
             || orphan_relative(new_path).is_some()
-            || cache_relative(path).is_some_and(|relative| {
-                relative == Path::new(CACHE_FILES) || relative == Path::new(CACHE_ORPHAN)
-            })
-            || cache_relative(new_path).is_some_and(|relative| {
-                relative == Path::new(CACHE_FILES) || relative == Path::new(CACHE_ORPHAN)
-            })
         {
             return Err(RusticError::new(
                 ErrorKind::Unsupported,
@@ -483,7 +503,8 @@ impl<'a> ControlVfs<'a> {
             .attach_context("path", path.display().to_string())
             .attach_context("new_path", new_path.display().to_string()));
         }
-        let (Some(relative), Some(new_relative)) = (cache_relative(path), cache_relative(new_path))
+        let (Some(relative), Some(new_relative)) =
+            (config_relative(path), config_relative(new_path))
         else {
             return Err(RusticError::new(
                 ErrorKind::Unsupported,
@@ -866,7 +887,7 @@ impl<'a> ControlVfs<'a> {
                 subtree: None,
             });
         }
-        if let Some(name) = [CACHE_FILES, CACHE_ORPHAN]
+        if let Some(name) = [CACHE_FILES, CACHE_ORPHAN, CACHE_CONFIG]
             .into_iter()
             .find(|name| relative == Path::new(name))
         {
@@ -876,9 +897,27 @@ impl<'a> ControlVfs<'a> {
                 Metadata::default(),
             ));
         }
-        let entry = self.find_cache_entry(relative)?;
-        let name = relative.file_name()?;
-        Some(match entry {
+        None
+    }
+
+    /// Returns the virtual [`Node`] for a path relative to `cache/config`.
+    fn config_node(&self, relative: &Path, path: &Path) -> RusticResult<Node> {
+        if relative.as_os_str().is_empty() {
+            return Ok(Node::new_node(
+                OsStr::new(CACHE_CONFIG),
+                NodeType::Dir,
+                Metadata::default(),
+            ));
+        }
+        let entry = self.find_cache_entry(relative).ok_or_else(|| {
+            RusticError::new(ErrorKind::Vfs, "Path `{path}` does not exist in `cache`.")
+                .attach_context("path", path.display().to_string())
+        })?;
+        let name = relative.file_name().ok_or_else(|| {
+            RusticError::new(ErrorKind::Vfs, "Path `{path}` does not exist in `cache`.")
+                .attach_context("path", path.display().to_string())
+        })?;
+        Ok(match entry {
             CacheEntry::Dir => Node::new_node(name, NodeType::Dir, Metadata::default()),
             CacheEntry::StickyFile => virtual_file_node(name),
         })
@@ -887,7 +926,7 @@ impl<'a> ControlVfs<'a> {
     /// Whether `relative` is a directory known to the cache configuration.
     ///
     /// Directories of the current snapshot, staged directories and directories
-    /// configured in `cache-config` are all known.
+    /// configured in `cache/config` are all known.
     fn cache_dir_exists(&self, relative: &Path) -> bool {
         if relative.as_os_str().is_empty() {
             return true;
@@ -931,7 +970,7 @@ impl<'a> ControlVfs<'a> {
     }
 
     /// Returns the names of all child directories of `relative`, merging the
-    /// current snapshot, the staging area and `cache-config`.
+    /// current snapshot, the staging area and `cache/config`.
     fn cache_child_dirs(&self, relative: &Path) -> RusticResult<BTreeSet<OsString>> {
         let mut names = BTreeSet::new();
         if let Some(children) = self.snapshot_child_dirs(relative) {
@@ -971,20 +1010,22 @@ impl<'a> ControlVfs<'a> {
         Ok(names)
     }
 
+    /// Adds the entries of the `cache` root directory to `entries`.
+    fn cache_entries(&self, entries: &mut BTreeMap<OsString, Node>) {
+        for name in [CACHE_CONFIG, CACHE_FILES, CACHE_ORPHAN] {
+            entries.insert(
+                OsString::from(name),
+                Node::new_node(OsStr::new(name), NodeType::Dir, Metadata::default()),
+            );
+        }
+    }
+
     /// Adds the entries of the cache-configured directory `relative` to `entries`.
-    fn cache_entries(
+    fn config_entries(
         &self,
         relative: &Path,
         entries: &mut BTreeMap<OsString, Node>,
     ) -> RusticResult<()> {
-        if relative.as_os_str().is_empty() {
-            for name in [CACHE_FILES, CACHE_ORPHAN] {
-                entries.insert(
-                    OsString::from(name),
-                    Node::new_node(OsStr::new(name), NodeType::Dir, Metadata::default()),
-                );
-            }
-        }
         for name in self.cache_child_dirs(relative)? {
             if self.staging_area().is_deleted(&relative.join(&name)) {
                 continue;
