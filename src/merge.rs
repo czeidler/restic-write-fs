@@ -39,7 +39,11 @@ pub fn merge<S: IndexedTree>(
             };
             repo.merge_snapshots(&snapshots, &|_, _| std::cmp::Ordering::Equal, result)
         }
-        Some(base) => three_way_merge(repo, ours, theirs, base),
+        Some(base) => {
+            let result = three_way_merge(repo, ours, theirs, base)?;
+            repo.save_snapshots(vec![result.clone()])?;
+            Ok(result)
+        }
     }
 }
 
@@ -156,14 +160,20 @@ fn merge_branch<S: Open + IndexedTree>(
         }
         if base.id == ours.id {
             // Fast forward: `theirs` is a descendant of the main branch.
+            if theirs.tree == ours.tree {
+                return Ok(ours);
+            }
             return save_merged(repo, theirs.clone(), main_device);
         }
     }
 
     let merged = match base {
-        Some(base) => three_way_merge(repo, ours, theirs.clone(), base)?,
-        None => two_way_merge(repo, ours, theirs.clone())?,
+        Some(base) => three_way_merge(repo, ours.clone(), theirs.clone(), base)?,
+        None => two_way_merge(repo, ours.clone(), theirs.clone())?,
     };
+    if merged.tree == ours.tree {
+        return Ok(ours);
+    }
     save_merged(repo, merged, main_device)
 }
 
@@ -200,14 +210,13 @@ fn save_merged<S: Open>(
     main_device: &str,
 ) -> RusticResult<SnapshotFile> {
     snapshot.id = Default::default();
-    snapshot
-        .tags
-        .add(format!("{DEVICE_TAG_PREFIX}{main_device}"));
+    let device_tag = format!("{DEVICE_TAG_PREFIX}{main_device}");
+    snapshot.tags.add(device_tag.clone());
     repo.save_snapshots(vec![snapshot.clone()])?;
     let saved = repo
         .get_matching_snapshots(|candidate| candidate.time == snapshot.time)?
         .into_iter()
-        .find(|candidate| candidate.tree == snapshot.tree)
+        .find(|candidate| candidate.tree == snapshot.tree && candidate.tags.contains(&device_tag))
         .ok_or_else(|| RusticError::new(ErrorKind::Internal, "Inserted snapshot not found."))?;
     Ok(saved)
 }
@@ -254,9 +263,8 @@ fn common_ancestor(
 ) -> Option<SnapshotFile> {
     let mut by_device: BTreeMap<&str, Vec<&SnapshotFile>> = BTreeMap::new();
     for snapshot in snapshots {
-        if let Some(device) = device_id(snapshot) {
-            by_device.entry(device).or_default().push(snapshot);
-        }
+        let device = device_id(snapshot).unwrap_or(VIRTUAL_DEVICE);
+        by_device.entry(device).or_default().push(snapshot);
     }
     for group in by_device.values_mut() {
         group.sort_by(|a, b| a.time.cmp(&b.time));
@@ -265,16 +273,16 @@ fn common_ancestor(
     let our_parents = parent_ids(ours);
     let their_parents = parent_ids(theirs);
 
-    let from_ours = device_id(ours)
-        .and_then(|device| by_device.get(device))
+    let from_ours = by_device
+        .get(device_id(ours).unwrap_or(VIRTUAL_DEVICE))
         .and_then(|group| {
             group
                 .iter()
                 .rev()
                 .find(|candidate| their_parents.contains(&candidate.id))
         });
-    let from_theirs = device_id(theirs)
-        .and_then(|device| by_device.get(device))
+    let from_theirs = by_device
+        .get(device_id(theirs).unwrap_or(VIRTUAL_DEVICE))
         .and_then(|group| {
             group
                 .iter()
@@ -325,6 +333,7 @@ fn three_way_merge<S: IndexedTree>(
 
     let mut result = result_snapshot(&ours, &theirs)?;
     result.tree = tree_id;
+    result.parents = vec![ours.id, theirs.id];
     summary.backup_end = Zoned::now();
     summary.backup_duration = summary
         .backup_end
@@ -335,7 +344,6 @@ fn three_way_merge<S: IndexedTree>(
         .and_then(|span| span.total(Unit::Second))
         .unwrap_or_default();
     result.summary = Some(summary);
-    repo.save_snapshots(vec![result.clone()])?;
     Ok(result)
 }
 

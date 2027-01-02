@@ -1486,3 +1486,30 @@ fn control_cache_entries_report_sizes() -> RusticResult<()> {
     assert_eq!(meta.size, 6);
     Ok(())
 }
+
+#[test]
+fn repeated_sync_without_changes_creates_no_snapshots() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "original");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    // Create one real change and sync it.
+    let fh = vfs.create(Path::new("/current/new.txt"))?;
+    vfs.write(fh, 0, b"new".to_vec())?;
+    vfs.release(fh);
+    vfs.utimens(Path::new("/control/sync"))?;
+    test.refresh()?;
+    let after_change = test.repo.get_all_snapshots()?.len();
+    assert_eq!(after_change, 2);
+
+    // Repeated syncs without changes must not create snapshots.
+    for _ in 0..3 {
+        vfs.utimens(Path::new("/control/sync"))?;
+    }
+    test.refresh()?;
+    assert_eq!(test.repo.get_all_snapshots()?.len(), after_change);
+    Ok(())
+}
