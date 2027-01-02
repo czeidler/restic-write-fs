@@ -190,6 +190,12 @@ impl Cache {
         self.blobs_directory().join(prefix).join(hash)
     }
 
+    /// Returns whether the blob with the given id is stored in the cache.
+    #[must_use]
+    pub fn contains_blob(&self, id: &DataId) -> bool {
+        self.blob_path(id.to_hex().as_str()).is_file()
+    }
+
     /// Reads the blob with the given id from the cache.
     ///
     /// Returns `None` if the blob is not cached.
@@ -232,6 +238,103 @@ impl Cache {
         }
     }
 
+    /// Returns the hashes of all blobs stored in the cache.
+    ///
+    /// # Errors
+    ///
+    /// * If the cache directory could not be read.
+    pub fn cached_blobs(&self) -> RusticResult<BTreeSet<String>> {
+        let blobs_dir = self.blobs_directory();
+        let mut blobs = BTreeSet::new();
+        let entries = fs::read_dir(&blobs_dir).map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to read cache blobs directory `{blobs_dir}`.",
+                err,
+            )
+            .attach_context("path", blobs_dir.display().to_string())
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to read entry of cache blobs directory `{blobs_dir}`.",
+                    err,
+                )
+                .attach_context("path", blobs_dir.display().to_string())
+            })?;
+            let prefix = entry.path();
+            if !prefix.is_dir() {
+                continue;
+            }
+            let files = fs::read_dir(&prefix).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to read cache blob directory `{prefix}`.",
+                    err,
+                )
+                .attach_context("path", prefix.display().to_string())
+            })?;
+            for file in files {
+                let file = file.map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to read entry of cache blob directory `{prefix}`.",
+                        err,
+                    )
+                    .attach_context("path", prefix.display().to_string())
+                })?;
+                if file.path().is_file() {
+                    blobs.insert(file.file_name().to_string_lossy().to_string());
+                }
+            }
+        }
+        Ok(blobs)
+    }
+
+    /// Returns the hashes of all blobs referenced by `tree`.
+    ///
+    /// # Errors
+    ///
+    /// * If the tree could not be read.
+    pub fn tree_blobs<S: IndexedFull>(
+        &self,
+        repo: &Repository<S>,
+        tree: &Tree,
+    ) -> RusticResult<BTreeSet<String>> {
+        let mut blobs = BTreeSet::new();
+        self.collect_tree_blobs(repo, tree, &mut blobs)?;
+        Ok(blobs)
+    }
+
+    /// Removes the blob with the given hash from the cache.
+    ///
+    /// Missing blobs are ignored.
+    ///
+    /// # Errors
+    ///
+    /// * If the cached blob could not be removed.
+    pub fn remove_blob(&self, hash: &str) -> RusticResult<()> {
+        let path = self.blob_path(hash);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                return Err(RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to remove cached blob `{path}`.",
+                    err,
+                )
+                .attach_context("path", path.display().to_string()));
+            }
+        }
+        if let Some(parent) = path.parent() {
+            // Remove the now empty prefix directory.
+            _ = fs::remove_dir(parent);
+        }
+        Ok(())
+    }
+
     /// Removes all cached blobs which are not part of `tree`.
     ///
     /// # Arguments
@@ -249,8 +352,7 @@ impl Cache {
         repo: &Repository<S>,
         tree: &Tree,
     ) -> RusticResult<()> {
-        let mut used = BTreeSet::new();
-        self.collect_tree_blobs(repo, tree, &mut used)?;
+        let used = self.tree_blobs(repo, tree)?;
         self.remove_unused_blobs(&used)
     }
 

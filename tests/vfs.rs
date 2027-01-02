@@ -1252,3 +1252,179 @@ fn snapshot_restores_orphaned_frozen_files() -> RusticResult<()> {
     );
     Ok(())
 }
+
+#[test]
+fn control_cache_files_lists_cached_files() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("test/sub/file.txt", "cached contents");
+    test.write("other.txt", "not cached");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    // No blobs are cached yet, so no files are listed.
+    let names = |path: &Path| -> RusticResult<Vec<std::ffi::OsString>> {
+        Ok(vfs
+            .dir_entries_from_path(path)?
+            .into_iter()
+            .map(|node| node.name().into_owned())
+            .collect())
+    };
+    assert!(names(Path::new("/control/cache/files"))?.is_empty());
+    assert!(
+        vfs.getattr(Path::new("/control/cache/files/test/sub/file.txt"))
+            .is_err()
+    );
+
+    // Reading the file populates the cache.
+    let fh = vfs
+        .open(Path::new("/current/test/sub/file.txt"))?
+        .expect("file handle");
+    vfs.read(fh, 0, 64)?;
+    vfs.release(fh);
+
+    assert_eq!(
+        names(Path::new("/control/cache/files"))?,
+        [std::ffi::OsString::from("test")]
+    );
+    assert_eq!(
+        names(Path::new("/control/cache/files/test"))?,
+        [std::ffi::OsString::from("sub")]
+    );
+    assert_eq!(
+        names(Path::new("/control/cache/files/test/sub"))?,
+        [std::ffi::OsString::from("file.txt")]
+    );
+    let (_, node_type) = vfs.getattr(Path::new("/control/cache/files/test/sub/file.txt"))?;
+    assert_eq!(node_type, NodeType::File);
+
+    // Renaming below cache/files is rejected.
+    assert!(
+        vfs.rename(
+            Path::new("/control/cache/files/test/sub/file.txt"),
+            Path::new("/control/cache/files/renamed.txt")
+        )
+        .is_err()
+    );
+
+    // Removing a file removes its blobs from the cache.
+    vfs.unlink(Path::new("/control/cache/files/test/sub/file.txt"))?;
+    assert!(
+        vfs.getattr(Path::new("/control/cache/files/test/sub/file.txt"))
+            .is_err()
+    );
+    assert!(names(Path::new("/control/cache/files"))?.is_empty());
+    let fh = vfs
+        .open(Path::new("/current/test/sub/file.txt"))?
+        .expect("file handle");
+    // Reading re-populates the cache.
+    vfs.read(fh, 0, 64)?;
+    vfs.release(fh);
+    assert_eq!(
+        names(Path::new("/control/cache/files/test/sub"))?,
+        [std::ffi::OsString::from("file.txt")]
+    );
+
+    // Removing the top-level directory removes all cached blobs below it.
+    vfs.rmdir(Path::new("/control/cache/files/test"))?;
+    assert!(names(Path::new("/control/cache/files"))?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn control_cache_orphan_lists_and_removes_orphaned_blobs() -> RusticResult<()> {
+    let mut test = TestRepo::new()?;
+    test.write("file.txt", "cached contents");
+    test.snapshot()?;
+
+    let base = tempfile::tempdir().unwrap();
+    let vfs = vfs_for(&test, base.path())?;
+
+    // Populate the cache with the file's blobs.
+    let fh = vfs
+        .open(Path::new("/current/file.txt"))?
+        .expect("file handle");
+    vfs.read(fh, 0, 64)?;
+    vfs.release(fh);
+
+    // No orphaned blobs so far.
+    let names = |path: &Path| -> RusticResult<Vec<std::ffi::OsString>> {
+        Ok(vfs
+            .dir_entries_from_path(path)?
+            .into_iter()
+            .map(|node| node.name().into_owned())
+            .collect())
+    };
+    assert!(names(Path::new("/control/cache/orphan"))?.is_empty());
+
+    // Write an orphan blob directly into the cache.
+    let snapshot = test
+        .repo
+        .get_all_snapshots()?
+        .into_iter()
+        .max_by_key(|snapshot| snapshot.time.clone())
+        .expect("snapshot");
+    let node = test
+        .repo
+        .node_from_snapshot_and_path(&snapshot, "file.txt")?;
+    let mut in_use = std::collections::BTreeSet::new();
+    for id in node.content.clone().expect("file content") {
+        in_use.insert(id.to_hex().as_str().to_string());
+    }
+    let orphan: rustic_core::DataId = format!("{:064x}", 42).parse().unwrap();
+    let orphan_hash = orphan.to_hex().as_str().to_string();
+    let blob_dir = base.path().join("cache/blobs").join(&orphan_hash[..2]);
+    fs::create_dir_all(&blob_dir).unwrap();
+    fs::write(blob_dir.join(&orphan_hash), b"orphan").unwrap();
+
+    let prefix = &orphan_hash[..2];
+    assert_eq!(
+        names(Path::new("/control/cache/orphan"))?,
+        [std::ffi::OsString::from(prefix)]
+    );
+    let hashes: Vec<_> = names(&Path::new("/control/cache/orphan").join(prefix))?
+        .into_iter()
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(hashes, [orphan_hash.clone()]);
+
+    // The blobs of file.txt are not listed as orphaned.
+    for hash in &in_use {
+        let prefix = Path::new("/control/cache/orphan").join(&hash[..2]);
+        if let Ok(entries) = vfs.dir_entries_from_path(&prefix) {
+            assert!(
+                entries
+                    .iter()
+                    .all(|node| node.name().to_str() != Some(hash.as_str()))
+            );
+        }
+    }
+
+    // Removing the orphan blob removes it from the cache.
+    let orphan_path = format!("/control/cache/orphan/{prefix}/{orphan_hash}");
+    vfs.unlink(Path::new(&orphan_path))?;
+    assert!(vfs.getattr(Path::new(&orphan_path)).is_err());
+    assert!(names(Path::new("/control/cache/orphan"))?.is_empty());
+    assert!(
+        !base
+            .path()
+            .join("cache/blobs")
+            .join(prefix)
+            .join(&orphan_hash)
+            .exists()
+    );
+
+    // Removing a directory removes all orphan blobs in it.
+    let other: rustic_core::DataId = format!("{:064x}", 43).parse().unwrap();
+    let other_hash = other.to_hex().as_str().to_string();
+    let other_dir = base.path().join("cache/blobs").join(&other_hash[..2]);
+    fs::create_dir_all(&other_dir).unwrap();
+    fs::write(other_dir.join(&other_hash), b"orphan").unwrap();
+    vfs.rmdir(Path::new(&format!(
+        "/control/cache/orphan/{}",
+        &other_hash[..2]
+    )))?;
+    assert!(names(Path::new("/control/cache/orphan"))?.is_empty());
+    Ok(())
+}

@@ -12,7 +12,7 @@ use std::{
 use rustic_core::{
     ErrorKind, RusticError, RusticResult,
     jiff::Timestamp,
-    repofile::{Metadata, Node, NodeType, SnapshotFile},
+    repofile::{Metadata, Node, NodeType, SnapshotFile, Tree},
 };
 
 use crate::{
@@ -57,9 +57,70 @@ fn sync_node(touched: Option<&Timestamp>, now: bool) -> Node {
     Node::new_node(OsStr::new("sync"), NodeType::File, meta)
 }
 
+/// Name of the virtual directory listing the cached files of the snapshot.
+const CACHE_FILES: &str = "files";
+
+/// Name of the virtual directory listing orphaned cached blobs.
+const CACHE_ORPHAN: &str = "orphan";
+
+/// Maximum length of the virtual file names shown below `cache/files`.
+const MAX_CACHE_FILE_NAME_LEN: usize = 256;
+
+/// Prefix prepended to file names which are only partially cached.
+const PARTIAL_PREFIX: &str = "[Partial] ";
+
 /// Returns the path relative to the `cache` tree if `path` is within it.
 fn cache_relative(path: &Path) -> Option<PathBuf> {
     path.strip_prefix("cache").ok().map(Path::to_path_buf)
+}
+
+/// Returns the path relative to `cache/files` if `path` is within it.
+fn files_relative(path: &Path) -> Option<PathBuf> {
+    cache_relative(path)?
+        .strip_prefix(CACHE_FILES)
+        .ok()
+        .map(Path::to_path_buf)
+}
+
+/// Returns the path relative to `cache/orphan` if `path` is within it.
+fn orphan_relative(path: &Path) -> Option<PathBuf> {
+    cache_relative(path)?
+        .strip_prefix(CACHE_ORPHAN)
+        .ok()
+        .map(Path::to_path_buf)
+}
+
+/// Returns the two-character prefix directory of a blob hash.
+fn blob_prefix(hash: &str) -> &str {
+    &hash[..hash.len().min(2)]
+}
+
+/// Returns the virtual name of a cached file.
+///
+/// Partially cached files are prefixed with `[Partial] `. If the name would be
+/// longer than [`MAX_CACHE_FILE_NAME_LEN`], the front is replaced by `...`
+/// keeping the end of the name.
+fn cache_file_name(name: &OsStr, partial: bool) -> OsString {
+    let name = name.to_string_lossy();
+    let prefix = if partial { PARTIAL_PREFIX } else { "" };
+    if prefix.len() + name.len() <= MAX_CACHE_FILE_NAME_LEN {
+        return OsString::from(format!("{prefix}{name}"));
+    }
+    let marker = "...";
+    let available = MAX_CACHE_FILE_NAME_LEN.saturating_sub(prefix.len() + marker.len());
+    let mut start = name.len().saturating_sub(available);
+    while start < name.len() && !name.is_char_boundary(start) {
+        start += 1;
+    }
+    OsString::from(format!("{prefix}{marker}{}", &name[start..]))
+}
+
+/// A file of the current snapshot which is (partially) present in the cache.
+struct CachedFile {
+    /// Path of the file within the snapshot.
+    path: PathBuf,
+    /// Whether only some of the file's blobs are cached.
+    partial: bool,
 }
 
 /// The virtual `control` tree of a [`Vfs`](crate::vfs::Vfs).
@@ -126,6 +187,12 @@ impl<'a> ControlVfs<'a> {
             let now = self.sync_touch_in_progress().load(Ordering::SeqCst);
             return Ok(sync_node(times.get(path), now));
         }
+        if let Some(relative) = files_relative(path) {
+            return self.files_node(&relative, path);
+        }
+        if let Some(relative) = orphan_relative(path) {
+            return self.orphan_node(&relative, path);
+        }
         if let Some(relative) = cache_relative(path) {
             return self.cache_node(&relative).ok_or_else(|| {
                 RusticError::new(ErrorKind::Vfs, "Path `{path}` does not exist in `cache`.")
@@ -154,6 +221,12 @@ impl<'a> ControlVfs<'a> {
             let cache = Node::new_node(OsStr::new("cache"), NodeType::Dir, Metadata::default());
             entries.insert(cache.name().to_os_string(), cache);
             return Ok(entries.into_values().collect());
+        }
+        if let Some(relative) = files_relative(path) {
+            return self.files_entries(&relative, path);
+        }
+        if let Some(relative) = orphan_relative(path) {
+            return self.orphan_entries(&relative, path);
         }
         if let Some(relative) = cache_relative(path) {
             let node = self.cache_node(&relative).ok_or_else(|| {
@@ -193,6 +266,14 @@ impl<'a> ControlVfs<'a> {
             self.set_sync_touch_in_progress(false);
             return result.map(|_| ());
         }
+        if let Some(relative) = files_relative(path) {
+            self.files_node(&relative, path)?;
+            return Ok(());
+        }
+        if let Some(relative) = orphan_relative(path) {
+            self.orphan_node(&relative, path)?;
+            return Ok(());
+        }
         if let Some(relative) = cache_relative(path) {
             if self.find_cache_entry(&relative).is_some() {
                 return Ok(());
@@ -224,6 +305,24 @@ impl<'a> ControlVfs<'a> {
 
     /// Removes a file from the cache configuration.
     pub fn unlink(&self, path: &Path) -> RusticResult<()> {
+        if let Some(relative) = files_relative(path) {
+            if relative.as_os_str().is_empty() {
+                return Err(
+                    RusticError::new(ErrorKind::Unsupported, "Cannot remove `{path}`.")
+                        .attach_context("path", path.display().to_string()),
+                );
+            }
+            return self.remove_cached_file(&relative);
+        }
+        if let Some(relative) = orphan_relative(path) {
+            if relative.as_os_str().is_empty() {
+                return Err(
+                    RusticError::new(ErrorKind::Unsupported, "Cannot remove `{path}`.")
+                        .attach_context("path", path.display().to_string()),
+                );
+            }
+            return self.remove_orphan_entry(&relative, path);
+        }
         let Some(relative) = cache_relative(path) else {
             return Err(
                 RusticError::new(ErrorKind::Unsupported, "Cannot remove `{path}`.")
@@ -256,6 +355,17 @@ impl<'a> ControlVfs<'a> {
 
     /// Creates a directory in the cache configuration.
     pub fn mkdir(&self, path: &Path) -> RusticResult<()> {
+        if files_relative(path).is_some()
+            || orphan_relative(path).is_some()
+            || cache_relative(path).is_some_and(|relative| {
+                relative == Path::new(CACHE_ORPHAN) || relative == Path::new(CACHE_FILES)
+            })
+        {
+            return Err(
+                RusticError::new(ErrorKind::Unsupported, "Cannot create `{path}`.")
+                    .attach_context("path", path.display().to_string()),
+            );
+        }
         let Some(relative) = cache_relative(path) else {
             return Err(
                 RusticError::new(ErrorKind::Unsupported, "Cannot create `{path}`.")
@@ -288,6 +398,24 @@ impl<'a> ControlVfs<'a> {
 
     /// Removes a directory from the cache configuration.
     pub fn rmdir(&self, path: &Path) -> RusticResult<()> {
+        if let Some(relative) = files_relative(path) {
+            if relative.as_os_str().is_empty() {
+                return Err(
+                    RusticError::new(ErrorKind::InvalidInput, "Cannot remove `{path}`.")
+                        .attach_context("path", path.display().to_string()),
+                );
+            }
+            return self.remove_cached_dir(&relative, path);
+        }
+        if let Some(relative) = orphan_relative(path) {
+            if relative.as_os_str().is_empty() {
+                return Err(
+                    RusticError::new(ErrorKind::InvalidInput, "Cannot remove `{path}`.")
+                        .attach_context("path", path.display().to_string()),
+                );
+            }
+            return self.remove_orphan_dir(&relative, path);
+        }
         let Some(relative) = cache_relative(path) else {
             return Err(
                 RusticError::new(ErrorKind::Unsupported, "Cannot remove `{path}`.")
@@ -321,6 +449,24 @@ impl<'a> ControlVfs<'a> {
 
     /// Renames an entry within the cache configuration.
     pub fn rename(&self, path: &Path, new_path: &Path) -> RusticResult<()> {
+        if files_relative(path).is_some()
+            || files_relative(new_path).is_some()
+            || orphan_relative(path).is_some()
+            || orphan_relative(new_path).is_some()
+            || cache_relative(path).is_some_and(|relative| {
+                relative == Path::new(CACHE_FILES) || relative == Path::new(CACHE_ORPHAN)
+            })
+            || cache_relative(new_path).is_some_and(|relative| {
+                relative == Path::new(CACHE_FILES) || relative == Path::new(CACHE_ORPHAN)
+            })
+        {
+            return Err(RusticError::new(
+                ErrorKind::Unsupported,
+                "Cannot rename `{path}` to `{new_path}`.",
+            )
+            .attach_context("path", path.display().to_string())
+            .attach_context("new_path", new_path.display().to_string()));
+        }
         let (Some(relative), Some(new_relative)) = (cache_relative(path), cache_relative(new_path))
         else {
             return Err(RusticError::new(
@@ -333,6 +479,344 @@ impl<'a> ControlVfs<'a> {
         self.rename_cache_entry(&relative, &new_relative)
     }
 
+    /// Returns all files of the current snapshot which have at least one blob
+    /// in the cache.
+    fn cached_files(&self) -> RusticResult<Vec<CachedFile>> {
+        let tree_id = self.snapshot().read().unwrap().tree;
+        let tree = self.vfs.repo().get_tree(&tree_id)?;
+        let mut files = Vec::new();
+        self.collect_cached_files(&tree, Path::new(""), &mut files)?;
+        Ok(files)
+    }
+
+    fn collect_cached_files(
+        &self,
+        tree: &Tree,
+        prefix: &Path,
+        files: &mut Vec<CachedFile>,
+    ) -> RusticResult<()> {
+        for node in &tree.nodes {
+            let path = prefix.join(node.name());
+            if node.is_dir() {
+                if let Some(subtree) = node.subtree {
+                    let subtree = self.vfs.repo().get_tree(&subtree)?;
+                    self.collect_cached_files(&subtree, &path, files)?;
+                }
+            } else if node.is_file()
+                && let Some(content) = &node.content
+                && !content.is_empty()
+            {
+                let cached = content
+                    .iter()
+                    .filter(|id| self.cache().contains_blob(id))
+                    .count();
+                if cached == 0 {
+                    continue;
+                }
+                files.push(CachedFile {
+                    path,
+                    partial: cached < content.len(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the virtual [`Node`] for a path relative to `cache/files`.
+    fn files_node(&self, relative: &Path, path: &Path) -> RusticResult<Node> {
+        if relative.as_os_str().is_empty() {
+            return Ok(Node::new_node(
+                OsStr::new(CACHE_FILES),
+                NodeType::Dir,
+                Metadata::default(),
+            ));
+        }
+        let files = self.cached_files()?;
+        let is_dir = files
+            .iter()
+            .any(|file| file.path != relative && file.path.starts_with(relative));
+        if is_dir {
+            let name = relative.file_name().ok_or_else(|| {
+                RusticError::new(ErrorKind::Vfs, "Path `{path}` does not exist in `cache`.")
+                    .attach_context("path", path.display().to_string())
+            })?;
+            return Ok(Node::new_node(name, NodeType::Dir, Metadata::default()));
+        }
+        let parent = relative.parent().unwrap_or_else(|| Path::new(""));
+        let name = relative.file_name().ok_or_else(|| {
+            RusticError::new(ErrorKind::Vfs, "Path `{path}` does not exist in `cache`.")
+                .attach_context("path", path.display().to_string())
+        })?;
+        for file in &files {
+            if file.path.parent().unwrap_or_else(|| Path::new("")) == parent
+                && let Some(file_name) = file.path.file_name()
+                && cache_file_name(file_name, file.partial) == name
+            {
+                return Ok(virtual_file_node(name));
+            }
+        }
+        Err(
+            RusticError::new(ErrorKind::Vfs, "Path `{path}` does not exist in `cache`.")
+                .attach_context("path", path.display().to_string()),
+        )
+    }
+
+    /// Returns the entries of a directory relative to `cache/files`.
+    fn files_entries(&self, relative: &Path, path: &Path) -> RusticResult<Vec<Node>> {
+        let node = self.files_node(relative, path)?;
+        if !node.is_dir() {
+            return Err(
+                RusticError::new(ErrorKind::Vfs, "Path `{path}` is not a directory.")
+                    .attach_context("path", path.display().to_string()),
+            );
+        }
+        let files = self.cached_files()?;
+        let mut entries: BTreeMap<OsString, Node> = BTreeMap::new();
+        for file in files {
+            let rest = if relative.as_os_str().is_empty() {
+                file.path.as_path()
+            } else {
+                match file.path.strip_prefix(relative) {
+                    Ok(rest) => rest,
+                    Err(_) => continue,
+                }
+            };
+            let mut components = rest.components();
+            let Some(std::path::Component::Normal(name)) = components.next() else {
+                continue;
+            };
+            if components.next().is_some() {
+                entries.insert(
+                    name.to_os_string(),
+                    Node::new_node(name, NodeType::Dir, Metadata::default()),
+                );
+            } else {
+                let display = cache_file_name(name, file.partial);
+                entries.insert(display.clone(), virtual_file_node(&display));
+            }
+        }
+        Ok(entries.into_values().collect())
+    }
+
+    /// Returns the hashes of all blobs referenced by the current snapshot.
+    fn snapshot_blobs(&self) -> RusticResult<BTreeSet<String>> {
+        let tree_id = self.snapshot().read().unwrap().tree;
+        let tree = self.vfs.repo().get_tree(&tree_id)?;
+        self.cache().tree_blobs(&self.vfs.repo(), &tree)
+    }
+
+    /// Returns the hashes of the orphaned blobs in the cache.
+    fn orphan_blobs(&self) -> RusticResult<BTreeSet<String>> {
+        let blobs = self.cache().cached_blobs()?;
+        let used = self.snapshot_blobs()?;
+        Ok(blobs.difference(&used).cloned().collect())
+    }
+
+    /// Returns the virtual [`Node`] for a path relative to `cache/orphan`.
+    fn orphan_node(&self, relative: &Path, path: &Path) -> RusticResult<Node> {
+        if relative.as_os_str().is_empty() {
+            return Ok(Node::new_node(
+                OsStr::new(CACHE_ORPHAN),
+                NodeType::Dir,
+                Metadata::default(),
+            ));
+        }
+        let blobs = self.orphan_blobs()?;
+        let mut components = relative.components();
+        let Some(std::path::Component::Normal(first)) = components.next() else {
+            return Err(RusticError::new(
+                ErrorKind::Vfs,
+                "Path `{path}` does not exist in `cache`.",
+            )
+            .attach_context("path", path.display().to_string()));
+        };
+        let first = first.to_string_lossy();
+        match components.next() {
+            None => {
+                if blobs.iter().any(|hash| blob_prefix(hash) == first.as_ref()) {
+                    Ok(Node::new_node(
+                        OsStr::new(first.as_ref()),
+                        NodeType::Dir,
+                        Metadata::default(),
+                    ))
+                } else {
+                    Err(RusticError::new(
+                        ErrorKind::Vfs,
+                        "Path `{path}` does not exist in `cache`.",
+                    )
+                    .attach_context("path", path.display().to_string()))
+                }
+            }
+            Some(std::path::Component::Normal(name)) if components.next().is_none() => {
+                let name = name.to_string_lossy();
+                if blob_prefix(&name) == first.as_ref() && blobs.contains(name.as_ref()) {
+                    Ok(virtual_file_node(OsStr::new(name.as_ref())))
+                } else {
+                    Err(RusticError::new(
+                        ErrorKind::Vfs,
+                        "Path `{path}` does not exist in `cache`.",
+                    )
+                    .attach_context("path", path.display().to_string()))
+                }
+            }
+            _ => Err(
+                RusticError::new(ErrorKind::Vfs, "Path `{path}` does not exist in `cache`.")
+                    .attach_context("path", path.display().to_string()),
+            ),
+        }
+    }
+
+    /// Returns the entries of a directory relative to `cache/orphan`.
+    fn orphan_entries(&self, relative: &Path, path: &Path) -> RusticResult<Vec<Node>> {
+        let node = self.orphan_node(relative, path)?;
+        if !node.is_dir() {
+            return Err(
+                RusticError::new(ErrorKind::Vfs, "Path `{path}` is not a directory.")
+                    .attach_context("path", path.display().to_string()),
+            );
+        }
+        let blobs = self.orphan_blobs()?;
+        let filter = relative.to_string_lossy();
+        let mut entries: BTreeMap<OsString, Node> = BTreeMap::new();
+        for hash in blobs {
+            if !filter.is_empty() && !hash.starts_with(filter.as_ref()) {
+                continue;
+            }
+            let prefix = blob_prefix(&hash);
+            if relative.as_os_str().is_empty() {
+                entries.insert(
+                    OsString::from(prefix),
+                    Node::new_node(OsStr::new(prefix), NodeType::Dir, Metadata::default()),
+                );
+            } else {
+                entries.insert(OsString::from(&hash), virtual_file_node(OsStr::new(&hash)));
+            }
+        }
+        Ok(entries.into_values().collect())
+    }
+
+    /// Returns the snapshot path of a virtual file below `cache/files`.
+    fn cached_file_path(&self, relative: &Path) -> RusticResult<Option<PathBuf>> {
+        let parent = relative.parent().unwrap_or_else(|| Path::new(""));
+        let Some(name) = relative.file_name() else {
+            return Ok(None);
+        };
+        for file in self.cached_files()? {
+            if file.path.parent().unwrap_or_else(|| Path::new("")) == parent
+                && let Some(file_name) = file.path.file_name()
+                && cache_file_name(file_name, file.partial) == name
+            {
+                return Ok(Some(file.path));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Removes all cached blobs of the file `relative` below `cache/files`.
+    fn remove_cached_file(&self, relative: &Path) -> RusticResult<()> {
+        let Some(snapshot_path) = self.cached_file_path(relative)? else {
+            return Err(RusticError::new(
+                ErrorKind::Vfs,
+                "Path `cache/files/{relative}` does not exist.",
+            )
+            .attach_context("path", relative.display().to_string()));
+        };
+        let tree_id = self.snapshot().read().unwrap().tree;
+        let node = self.vfs.repo().node_from_path(tree_id, &snapshot_path)?;
+        if let Some(content) = node.content {
+            for id in content {
+                self.cache().remove_blob(id.to_hex().as_str())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes all cached blobs of the files in the directory `relative` below
+    /// `cache/files`.
+    fn remove_cached_dir(&self, relative: &Path, path: &Path) -> RusticResult<()> {
+        let node = self.files_node(relative, path)?;
+        if !node.is_dir() {
+            return Err(RusticError::new(
+                ErrorKind::InvalidInput,
+                "Path `{path}` is not a directory.",
+            )
+            .attach_context("path", path.display().to_string()));
+        }
+        let prefix = relative;
+        let tree_id = self.snapshot().read().unwrap().tree;
+        let tree = self.vfs.repo().get_tree(&tree_id)?;
+        let mut blobs = Vec::new();
+        self.collect_dir_blobs(&tree, Path::new(""), prefix, &mut blobs)?;
+        for id in blobs {
+            self.cache().remove_blob(id.to_hex().as_str())?;
+        }
+        Ok(())
+    }
+
+    /// Collects the blob hashes of all files below `prefix` in `tree`.
+    fn collect_dir_blobs(
+        &self,
+        tree: &Tree,
+        current: &Path,
+        prefix: &Path,
+        blobs: &mut Vec<rustic_core::DataId>,
+    ) -> RusticResult<()> {
+        for node in &tree.nodes {
+            let path = current.join(node.name());
+            if node.is_dir() {
+                if let Some(subtree) = node.subtree {
+                    let subtree = self.vfs.repo().get_tree(&subtree)?;
+                    self.collect_dir_blobs(&subtree, &path, prefix, blobs)?;
+                }
+            } else if node.is_file()
+                && path.starts_with(prefix)
+                && let Some(content) = &node.content
+            {
+                blobs.extend(content.iter().copied());
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes the orphaned blob at `relative` below `cache/orphan`.
+    fn remove_orphan_entry(&self, relative: &Path, path: &Path) -> RusticResult<()> {
+        let node = self.orphan_node(relative, path)?;
+        if node.is_dir() {
+            return Err(
+                RusticError::new(ErrorKind::InvalidInput, "Path `{path}` is a directory.")
+                    .attach_context("path", path.display().to_string()),
+            );
+        }
+        let hash = relative
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or_else(|| {
+                RusticError::new(ErrorKind::InvalidInput, "Invalid blob path.")
+                    .attach_context("path", path.display().to_string())
+            })?;
+        self.cache().remove_blob(hash)
+    }
+
+    /// Removes all orphaned blobs in the directory `relative` below
+    /// `cache/orphan`.
+    fn remove_orphan_dir(&self, relative: &Path, path: &Path) -> RusticResult<()> {
+        let node = self.orphan_node(relative, path)?;
+        if !node.is_dir() {
+            return Err(RusticError::new(
+                ErrorKind::InvalidInput,
+                "Path `{path}` is not a directory.",
+            )
+            .attach_context("path", path.display().to_string()));
+        }
+        let filter = relative.to_string_lossy();
+        for hash in self.orphan_blobs()? {
+            if filter.is_empty() || hash.starts_with(filter.as_ref()) {
+                self.cache().remove_blob(&hash)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Returns the virtual [`Node`] for a path relative to `cache`.
     fn cache_node(&self, relative: &Path) -> Option<Node> {
         if relative.as_os_str().is_empty() {
@@ -343,6 +827,16 @@ impl<'a> ControlVfs<'a> {
                 content: None,
                 subtree: None,
             });
+        }
+        if let Some(name) = [CACHE_FILES, CACHE_ORPHAN]
+            .into_iter()
+            .find(|name| relative == Path::new(name))
+        {
+            return Some(Node::new_node(
+                OsStr::new(name),
+                NodeType::Dir,
+                Metadata::default(),
+            ));
         }
         let entry = self.find_cache_entry(relative)?;
         let name = relative.file_name()?;
@@ -445,6 +939,14 @@ impl<'a> ControlVfs<'a> {
         relative: &Path,
         entries: &mut BTreeMap<OsString, Node>,
     ) -> RusticResult<()> {
+        if relative.as_os_str().is_empty() {
+            for name in [CACHE_FILES, CACHE_ORPHAN] {
+                entries.insert(
+                    OsString::from(name),
+                    Node::new_node(OsStr::new(name), NodeType::Dir, Metadata::default()),
+                );
+            }
+        }
         for name in self.cache_child_dirs(relative)? {
             if self.staging_area().is_deleted(&relative.join(&name)) {
                 continue;
@@ -591,5 +1093,39 @@ impl<'a> ControlVfs<'a> {
                 })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_file_name_prefixes_partial_files() {
+        assert_eq!(
+            cache_file_name(OsStr::new("file.txt"), false),
+            OsString::from("file.txt")
+        );
+        assert_eq!(
+            cache_file_name(OsStr::new("file.txt"), true),
+            OsString::from("[Partial] file.txt")
+        );
+    }
+
+    #[test]
+    fn cache_file_name_truncates_long_names() {
+        let name = format!("{}{}", "a".repeat(300), "remaining.txt");
+        let full = cache_file_name(OsStr::new(&name), false);
+        assert_eq!(full.len(), 256);
+        assert_eq!(
+            full,
+            OsString::from(format!("...{}", &name[name.len() - 253..]))
+        );
+
+        let partial = cache_file_name(OsStr::new(&name), true);
+        assert_eq!(partial.len(), 256);
+        let partial = partial.to_string_lossy();
+        assert!(partial.starts_with("[Partial] ..."));
+        assert!(partial.ends_with("remaining.txt"));
     }
 }
